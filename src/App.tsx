@@ -24,7 +24,9 @@ import {
   ChevronUp,
   ChevronDown,
   Settings,
-  Search
+  Search,
+  FileText,
+  FileDown
 } from 'lucide-react';
 import { INITIAL_ROOMS } from './constants';
 import { RoomLayout, Seat, SavedProposal, ProposalRoomSeats } from './types';
@@ -209,6 +211,7 @@ export default function App() {
   const [isEditMode, setIsEditMode] = useState(false);
   const [proposals, setProposals] = useState<SavedProposal[]>([]);
   const [proposalName, setProposalName] = useState('');
+  const [activeProposalName, setActiveProposalName] = useState<string>('');
   const [showSaved, setShowSaved] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     try {
@@ -648,6 +651,7 @@ export default function App() {
     };
 
     saveProposals([newProposal, ...proposals]);
+    setActiveProposalName(trimmedName);
     setProposalName('');
     showToast(`Proposition "${trimmedName}" enregistrée.`, 'success');
   };
@@ -673,6 +677,7 @@ export default function App() {
         }))
       };
     }));
+    setActiveProposalName(proposal.name);
     setShowSaved(false);
     showToast(`Proposition "${proposal.name}" appliquée.`, 'info');
   };
@@ -699,6 +704,32 @@ export default function App() {
       seats: room.seats.map(seat => ({ ...seat, isActive: true }))
     })));
     setProposalName('');
+    setActiveProposalName('');
+  };
+
+  const handleExportRoomPdf = async () => {
+    if (!activeRoom) return;
+    try {
+      const { exportRoomToPdf } = await import('./utils/pdfExport');
+      const title = proposalName.trim() || activeProposalName || undefined;
+      exportRoomToPdf(rooms, activeRoom, title);
+      showToast(`Plan PDF de "${activeRoom.name}" téléchargé.`, 'success');
+    } catch (err) {
+      console.error('Failed to export room PDF:', err);
+      showToast("Erreur lors de la génération du PDF.", 'error');
+    }
+  };
+
+  const handleExportAllPdf = async () => {
+    try {
+      const { exportAllRoomsToPdf } = await import('./utils/pdfExport');
+      const title = proposalName.trim() || activeProposalName || undefined;
+      exportAllRoomsToPdf(rooms, title);
+      showToast('Rapport PDF complet téléchargé.', 'success');
+    } catch (err) {
+      console.error('Failed to export full PDF:', err);
+      showToast("Erreur lors de la génération du PDF complet.", 'error');
+    }
   };
 
   const exportToJson = () => {
@@ -1045,7 +1076,14 @@ export default function App() {
               <FolderOpen className="w-4 h-4" /> Historique
             </button>
 
-            <div className="flex gap-1 border-x border-[var(--nav-border)] px-4 mx-2">
+            <div className="flex gap-1 border-x border-[var(--nav-border)] px-4 mx-2 items-center">
+              <button
+                onClick={handleExportAllPdf}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-black uppercase tracking-widest text-rose-400 hover:text-white hover:bg-rose-500/20 border border-rose-500/25 rounded-lg transition-all mr-1"
+                title="Exporter le rapport complet (toutes les salles actives) en PDF"
+              >
+                <FileDown className="w-4 h-4" /> PDF
+              </button>
               <button 
                 onClick={exportToJson}
                 className="p-2 text-[var(--nav-text-secondary)] hover:text-indigo-400 hover:bg-white/10 rounded-lg transition-all"
@@ -1128,11 +1166,26 @@ export default function App() {
               </button>
 
               <div className="grid grid-cols-2 gap-2">
+                <button
+                  onClick={() => { handleExportRoomPdf(); setShowMobileActions(false); }}
+                  className="flex items-center justify-center gap-2 py-3 bg-[var(--nav-btn-bg)] border border-rose-500/30 rounded-xl text-[10px] font-black uppercase text-rose-400 hover:text-white hover:bg-rose-500/20 transition-all"
+                >
+                  <FileText className="w-4 h-4" /> PDF Salle
+                </button>
+                <button
+                  onClick={() => { handleExportAllPdf(); setShowMobileActions(false); }}
+                  className="flex items-center justify-center gap-2 py-3 bg-[var(--nav-btn-bg)] border border-rose-500/30 rounded-xl text-[10px] font-black uppercase text-rose-400 hover:text-white hover:bg-rose-500/20 transition-all"
+                >
+                  <FileDown className="w-4 h-4" /> PDF Tout
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
                 <button 
                   onClick={() => { exportToJson(); setShowMobileActions(false); }}
                   className="flex items-center justify-center gap-2 py-3 bg-[var(--nav-btn-bg)] border border-[var(--nav-border)] rounded-xl text-[10px] font-black uppercase text-[var(--nav-text-secondary)] hover:text-indigo-400 transition-all"
                 >
-                  <Download className="w-4 h-4" /> Exporter
+                  <Download className="w-4 h-4" /> JSON
                 </button>
                 <label className="flex items-center justify-center gap-2 py-3 bg-[var(--nav-btn-bg)] border border-[var(--nav-border)] rounded-xl text-[10px] font-black uppercase text-[var(--nav-text-secondary)] hover:text-emerald-400 transition-all cursor-pointer">
                   <Upload className="w-4 h-4" /> Importer
@@ -1357,6 +1410,13 @@ export default function App() {
                   className="px-3 sm:px-5 py-2 sm:py-2.5 bg-[var(--btn-secondary-bg)] border border-[var(--border-color)] rounded-xl text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.2em] text-[var(--btn-secondary-text)] hover:bg-red-50 hover:text-red-500 dark:hover:bg-slate-700 dark:hover:text-white hover:border-red-200 transition-all shadow-sm active:scale-95"
                 >
                   Désactiver Tout
+                </button>
+                <button
+                  onClick={handleExportRoomPdf}
+                  className="flex items-center gap-2 px-3 sm:px-4 py-2 sm:py-2.5 bg-rose-600/10 border border-rose-500/30 rounded-xl text-[9px] sm:text-[10px] font-black uppercase tracking-widest text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white hover:border-rose-500 transition-all shadow-sm active:scale-95"
+                  title={`Exporter le plan de "${activeRoom.name}" en PDF`}
+                >
+                  <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> PDF Salle
                 </button>
               </div>
             </div>
