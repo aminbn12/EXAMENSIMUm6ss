@@ -5,12 +5,12 @@
 
 import { RoomLayout, Seat } from './types';
 
-const generateSeats = (idPrefix: string, rows: number, cols: number, blockId?: string): Seat[] => {
+const generateSeats = (idPrefix: string, rows: number, cols: number, blockId = 'default'): Seat[] => {
   const seats: Seat[] = [];
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       seats.push({
-        id: `${idPrefix}-${blockId || 'default'}-${r}-${c}`,
+        id: `${idPrefix}-${blockId}-${r}-${c}`,
         row: r,
         col: c,
         isActive: true,

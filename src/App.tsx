@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   XCircle,
@@ -17,7 +17,6 @@ import {
   Upload,
   Edit3,
   CheckSquare,
-  Grid,
   Shuffle,
   Menu,
   ChevronLeft,
@@ -25,12 +24,68 @@ import {
   ChevronUp,
   ChevronDown,
   Settings,
-  MoreVertical,
   Search
 } from 'lucide-react';
 import { INITIAL_ROOMS } from './constants';
-import { RoomLayout, Seat, SavedProposal } from './types';
+import { RoomLayout, Seat, SavedProposal, ProposalRoomSeats } from './types';
 import DEFAULT_PROPOSALS from './proposals.json';
+
+const DISMISSED_DEFAULTS_KEY = 'exam_dismissed_defaults';
+const DEFAULT_PROPOSAL_IDS = new Set((DEFAULT_PROPOSALS as SavedProposal[]).map(p => p.id));
+
+const getSeatBlockId = (seat: Seat): string => seat.blockId || 'default';
+
+const safeSetStorage = (key: string, value: string) => {
+  try {
+    localStorage.setItem(key, value);
+  } catch (err) {
+    console.warn(`Failed to write localStorage key "${key}":`, err);
+  }
+};
+
+const isValidRoomSeatsData = (val: unknown): val is ProposalRoomSeats => {
+  if (Array.isArray(val)) {
+    return val.every(v => typeof v === 'boolean');
+  }
+  if (val && typeof val === 'object') {
+    return Object.values(val as Record<string, unknown>).every(v => typeof v === 'boolean');
+  }
+  return false;
+};
+
+const isValidProposal = (item: unknown): item is SavedProposal => {
+  if (!item || typeof item !== 'object') return false;
+  const p = item as Record<string, unknown>;
+  if (typeof p.id !== 'string' || typeof p.name !== 'string' || typeof p.timestamp !== 'string') {
+    return false;
+  }
+  if (!p.roomData || typeof p.roomData !== 'object' || Array.isArray(p.roomData)) {
+    return false;
+  }
+  return Object.values(p.roomData as Record<string, unknown>).every(isValidRoomSeatsData);
+};
+
+const countProposalSeats = (proposal: SavedProposal, rooms: RoomLayout[]): number => {
+  let count = 0;
+  for (const room of rooms) {
+    const savedData = proposal.roomData?.[room.id];
+    if (!savedData) continue;
+    if (Array.isArray(savedData)) {
+      room.seats.forEach((seat, index) => {
+        if (!seat.isHidden && savedData[index] === true) {
+          count++;
+        }
+      });
+    } else {
+      room.seats.forEach(seat => {
+        if (!seat.isHidden && savedData[seat.id] === true) {
+          count++;
+        }
+      });
+    }
+  }
+  return count;
+};
 
 // Help component to auto-scale content to fit parent
 const FitContainer = ({ children }: { children: React.ReactNode }) => {
@@ -40,55 +95,66 @@ const FitContainer = ({ children }: { children: React.ReactNode }) => {
   const [isOverflowing, setIsOverflowing] = useState(false);
 
   useEffect(() => {
+    let rafId: number | null = null;
+
     const handleResize = () => {
-      if (!containerRef.current || !contentRef.current) return;
-      
-      const container = containerRef.current;
-      const content = contentRef.current;
-      
-      const padding = window.innerWidth < 768 ? 10 : 40; 
-      const availableWidth = container.offsetWidth - padding;
-      const availableHeight = container.offsetHeight - padding;
-      
-      const contentWidth = content.scrollWidth;
-      const contentHeight = content.scrollHeight;
-      
-      const scaleX = availableWidth / contentWidth;
-      const scaleY = availableHeight / contentHeight;
-      
-      // On small screens or limited space, we prioritize width and allow vertical scroll if needed
-      // but only if the vertical scale would be too aggressive (< 0.6)
-      let newScale = Math.min(scaleX, scaleY, 4.0);
-      
-      if (newScale < 0.6 && scaleX > 0.6) {
-        newScale = scaleX;
-        setIsOverflowing(true);
-      } else {
-        setIsOverflowing(false);
-      }
-      
-      setScale(Math.max(newScale, 0.3)); // Don't go below 0.3
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        if (!containerRef.current || !contentRef.current) return;
+
+        const container = containerRef.current;
+        const content = contentRef.current;
+
+        const padding = window.innerWidth < 768 ? 10 : 40;
+        const availableWidth = Math.max(container.offsetWidth - padding, 1);
+        const availableHeight = Math.max(container.offsetHeight - padding, 1);
+
+        const contentWidth = content.scrollWidth;
+        const contentHeight = content.scrollHeight;
+
+        if (contentWidth <= 0 || contentHeight <= 0) {
+          setScale(1);
+          setIsOverflowing(false);
+          return;
+        }
+
+        const scaleX = availableWidth / contentWidth;
+        const scaleY = availableHeight / contentHeight;
+
+        // On small screens or limited space, prioritize width and allow vertical scroll if needed
+        let newScale = Math.min(scaleX, scaleY, 4.0);
+        let nextOverflow = false;
+
+        if (newScale < 0.6 && scaleX > 0.6) {
+          newScale = scaleX;
+          nextOverflow = true;
+        }
+
+        const clampedScale = Math.max(newScale, 0.3);
+        setScale(prev => (Math.abs(prev - clampedScale) > 0.005 ? clampedScale : prev));
+        setIsOverflowing(prev => (prev !== nextOverflow ? nextOverflow : prev));
+      });
     };
 
     const resizeObserver = new ResizeObserver(handleResize);
     if (containerRef.current) resizeObserver.observe(containerRef.current);
     if (contentRef.current) resizeObserver.observe(contentRef.current);
-    
+
     window.addEventListener('resize', handleResize);
-    const timer = setTimeout(handleResize, 100);
-    
+    handleResize();
+
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       window.removeEventListener('resize', handleResize);
-      clearTimeout(timer);
     };
-  }, [children]);
+  }, []);
 
   return (
     <div ref={containerRef} className={`w-full h-full flex justify-center ${isOverflowing ? 'overflow-y-auto pt-10 pb-20' : 'items-center overflow-hidden'}`}>
-      <div 
-        ref={contentRef} 
-        style={{ 
+      <div
+        ref={contentRef}
+        style={{
           transform: `scale(${scale})`,
           transformOrigin: isOverflowing ? 'top center' : 'center center',
           transition: 'transform 0.3s cubic-bezier(0.4, 0, 0.2, 1)'
@@ -126,11 +192,15 @@ export default function App() {
       const saved = localStorage.getItem('exam_rooms_def');
       if (saved) {
         const parsed: RoomLayout[] = JSON.parse(saved);
-        // Force remove old bonus seats from local storage
-        return parsed.map(r => ({
-          ...r,
-          seats: r.seats.filter(s => !(s as any).isBonus)
-        }));
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          // Normalize legacy seats: strip old bonus seats and ensure blockId is always set
+          return parsed.map(r => ({
+            ...r,
+            seats: (r.seats || [])
+              .filter(s => !(s as unknown as { isBonus?: boolean }).isBonus)
+              .map(s => ({ ...s, blockId: s.blockId || 'default' }))
+          }));
+        }
       }
     } catch {}
     return INITIAL_ROOMS;
@@ -140,9 +210,15 @@ export default function App() {
   const [proposals, setProposals] = useState<SavedProposal[]>([]);
   const [proposalName, setProposalName] = useState('');
   const [showSaved, setShowSaved] = useState(false);
-  const [isDarkMode, setIsDarkMode] = useState(true);
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    try {
+      const savedTheme = localStorage.getItem('exam_theme');
+      if (savedTheme === 'light') return false;
+      if (savedTheme === 'dark') return true;
+    } catch {}
+    return true;
+  });
   const [magnifierEnabled, setMagnifierEnabled] = useState(false);
-  const [mousePosition, setMousePosition] = useState({ x: 0, y: 0 });
   const [isBatchMode, setIsBatchMode] = useState(false);
   const [isAlternating, setIsAlternating] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -150,68 +226,69 @@ export default function App() {
   const [isHeaderVisible, setIsHeaderVisible] = useState(true);
   const [showMobileActions, setShowMobileActions] = useState(false);
 
-  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
-    setToast({ message, type });
-    setTimeout(() => setToast(null), 3000);
-  };
+  const toastTimerRef = useRef<number | null>(null);
+  const isEditModeRef = useRef(isEditMode);
+  isEditModeRef.current = isEditMode;
 
-  // Change cursor when magnifier is enabled
-  useEffect(() => {
-    if (!magnifierEnabled) {
-      document.body.style.cursor = '';
-      return;
+  const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
     }
-    
-    const cursorUrl = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='10' fill='none' stroke='%234f46e5' stroke-width='2'/%3E%3C/svg%3E";
-    
-    const handleMouseMove = (e: MouseEvent) => {
-      setMousePosition({ x: e.clientX, y: e.clientY });
-      
-      // Check if over seat area - if not, show normal cursor
-      const element = document.elementFromPoint(e.clientX, e.clientY);
-      const isOverSeatArea = element?.closest('.seat-grid-container, .realistic-seat-container') !== null;
-      
-      if (!isOverSeatArea) {
-        document.body.style.cursor = '';
-      } else {
-        document.body.style.cursor = `url("${cursorUrl}"), auto`;
+    setToast({ message, type });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
       }
     };
-    
-    window.addEventListener('mousemove', handleMouseMove);
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      document.body.style.cursor = '';
-    };
-  }, [magnifierEnabled]);
+  }, []);
 
-  // Sync theme with document
+  // Sync theme with document & persist preference
   useEffect(() => {
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
     }
+    safeSetStorage('exam_theme', isDarkMode ? 'dark' : 'light');
   }, [isDarkMode]);
 
-  // Load proposals from localStorage and merge with defaults on mount
+  // Load proposals from localStorage and merge non-dismissed defaults on mount
   useEffect(() => {
     try {
       const saved = localStorage.getItem('exam_proposals');
       let currentProposals: SavedProposal[] = [];
       if (saved) {
-        currentProposals = JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          currentProposals = parsed.filter(isValidProposal);
+        }
       }
-      
-      // Filter defaults to only include those not already in currentProposals
+
+      let dismissedDefaults = new Set<string>();
+      const savedDismissed = localStorage.getItem(DISMISSED_DEFAULTS_KEY);
+      if (savedDismissed) {
+        const parsedDismissed = JSON.parse(savedDismissed);
+        if (Array.isArray(parsedDismissed)) {
+          dismissedDefaults = new Set(parsedDismissed.filter((x): x is string => typeof x === 'string'));
+        }
+      }
+
       const existingIds = new Set(currentProposals.map(p => p.id));
-      const newFromDefaults = (DEFAULT_PROPOSALS as SavedProposal[]).filter(p => !existingIds.has(p.id));
-      
+      const newFromDefaults = (DEFAULT_PROPOSALS as SavedProposal[]).filter(
+        p => !existingIds.has(p.id) && !dismissedDefaults.has(p.id)
+      );
+
       if (newFromDefaults.length > 0) {
-        // We put defaults first if they are new, or merge them
         const merged = [...newFromDefaults, ...currentProposals];
         setProposals(merged);
-        localStorage.setItem('exam_proposals', JSON.stringify(merged));
+        safeSetStorage('exam_proposals', JSON.stringify(merged));
       } else {
         setProposals(currentProposals);
       }
@@ -223,22 +300,23 @@ export default function App() {
 
   // Save room definitions on change
   useEffect(() => {
-    localStorage.setItem('exam_rooms_def', JSON.stringify(rooms));
+    safeSetStorage('exam_rooms_def', JSON.stringify(rooms));
   }, [rooms]);
 
   const saveProposals = (newProposals: SavedProposal[]) => {
     setProposals(newProposals);
-    localStorage.setItem('exam_proposals', JSON.stringify(newProposals));
+    safeSetStorage('exam_proposals', JSON.stringify(newProposals));
   };
 
-  const toggleSeat = (roomId: string, seatId: string) => {
+  const toggleSeat = useCallback((roomId: string, seatId: string) => {
+    const editMode = isEditModeRef.current;
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       return {
         ...room,
         seats: room.seats.map(seat => {
           if (seat.id === seatId) {
-            if (isEditMode) {
+            if (editMode) {
               return { ...seat, isHidden: !seat.isHidden };
             }
             return { ...seat, isActive: !seat.isActive };
@@ -247,22 +325,25 @@ export default function App() {
         })
       };
     }));
-  };
+  }, []);
 
   const toggleRow = (roomId: string, blockId: string, row: number) => {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats
-        .filter(s => s.blockId === blockId && s.row === row && !s.isHidden)
+        .filter(s => getSeatBlockId(s) === blockId && s.row === row && !s.isHidden)
         .sort((a, b) => a.col - b.col);
-      
+
+      if (blockSeats.length === 0) return room;
+
       if (isAlternating) {
         const alreadyPattern1 = blockSeats.every((s, i) => s.isActive === (i % 2 === 0));
+        const seatIdxMap = new Map<string, number>(blockSeats.map((s, idx) => [s.id, idx]));
         return {
           ...room,
           seats: room.seats.map(seat => {
-            if (seat.blockId === blockId && seat.row === row && !seat.isHidden) {
-              const idx = blockSeats.findIndex(s => s.id === seat.id);
+            const idx = seatIdxMap.get(seat.id);
+            if (idx !== undefined) {
               return { ...seat, isActive: alreadyPattern1 ? (idx % 2 !== 0) : (idx % 2 === 0) };
             }
             return seat;
@@ -274,7 +355,7 @@ export default function App() {
       return {
         ...room,
         seats: room.seats.map(seat => {
-          if (seat.blockId === blockId && seat.row === row && !seat.isHidden) {
+          if (getSeatBlockId(seat) === blockId && seat.row === row && !seat.isHidden) {
             return { ...seat, isActive: !allActive };
           }
           return seat;
@@ -287,16 +368,19 @@ export default function App() {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats
-        .filter(s => s.blockId === blockId && s.col === col && !s.isHidden)
+        .filter(s => getSeatBlockId(s) === blockId && s.col === col && !s.isHidden)
         .sort((a, b) => a.row - b.row);
+
+      if (blockSeats.length === 0) return room;
 
       if (isAlternating) {
         const alreadyPattern1 = blockSeats.every((s, i) => s.isActive === (i % 2 === 0));
+        const seatIdxMap = new Map<string, number>(blockSeats.map((s, idx) => [s.id, idx]));
         return {
           ...room,
           seats: room.seats.map(seat => {
-            if (seat.blockId === blockId && seat.col === col && !seat.isHidden) {
-              const idx = blockSeats.findIndex(s => s.id === seat.id);
+            const idx = seatIdxMap.get(seat.id);
+            if (idx !== undefined) {
               return { ...seat, isActive: alreadyPattern1 ? (idx % 2 !== 0) : (idx % 2 === 0) };
             }
             return seat;
@@ -308,7 +392,7 @@ export default function App() {
       return {
         ...room,
         seats: room.seats.map(seat => {
-          if (seat.blockId === blockId && seat.col === col && !seat.isHidden) {
+          if (getSeatBlockId(seat) === blockId && seat.col === col && !seat.isHidden) {
             return { ...seat, isActive: !allActive };
           }
           return seat;
@@ -343,7 +427,8 @@ export default function App() {
           });
         }
       }
-      return { ...room, seats: [...room.seats, ...newSeats] };
+      const nextOrder = room.blockOrder ? [...room.blockOrder, newBlockId] : undefined;
+      return { ...room, seats: [...room.seats, ...newSeats], blockOrder: nextOrder };
     }));
   };
 
@@ -351,22 +436,30 @@ export default function App() {
     if (!window.confirm("Supprimer ce bloc entier ?")) return;
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
-      return { ...room, seats: room.seats.filter(s => s.blockId !== blockId) };
+      const nextBlockNames = room.blockNames ? { ...room.blockNames } : undefined;
+      if (nextBlockNames) delete nextBlockNames[blockId];
+      const nextBlockOrder = room.blockOrder?.filter(id => id !== blockId);
+      return {
+        ...room,
+        seats: room.seats.filter(s => getSeatBlockId(s) !== blockId),
+        blockNames: nextBlockNames,
+        blockOrder: nextBlockOrder
+      };
     }));
   };
 
   const rotateBlock = (roomId: string, blockId: string) => {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
-      const blockSeats = room.seats.filter(s => s.blockId === blockId);
+      const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       if (blockSeats.length === 0) return room;
-      
+
       const maxRow = Math.max(...blockSeats.map(s => s.row));
-      
+
       return {
         ...room,
         seats: room.seats.map(seat => {
-          if (seat.blockId === blockId) {
+          if (getSeatBlockId(seat) === blockId) {
             // Rotate 90 degrees clockwise
             return {
               ...seat,
@@ -396,30 +489,33 @@ export default function App() {
   const moveBlock = (roomId: string, blockId: string, direction: 'left' | 'right') => {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
-      
-      const currentBlocks = new Set(room.seats.map(s => s.blockId || 'default'));
-      const order = room.blockOrder || Array.from(currentBlocks).sort();
-      
-      // Ensure all current blocks are in order array
+
+      const currentBlocks = new Set(room.seats.map(getSeatBlockId));
+      const baseOrder = room.blockOrder
+        ? room.blockOrder.filter(b => currentBlocks.has(b))
+        : Array.from(currentBlocks).sort();
+      const order = [...baseOrder];
+
+      // Ensure all current blocks are present without mutating state
       currentBlocks.forEach(b => {
         if (!order.includes(b)) order.push(b);
       });
-      
+
       const currentIndex = order.indexOf(blockId);
       if (currentIndex === -1) return room;
-      
+
       if (direction === 'left' && currentIndex > 0) {
         const newOrder = [...order];
         [newOrder[currentIndex - 1], newOrder[currentIndex]] = [newOrder[currentIndex], newOrder[currentIndex - 1]];
         return { ...room, blockOrder: newOrder };
       }
-      
+
       if (direction === 'right' && currentIndex < order.length - 1) {
         const newOrder = [...order];
         [newOrder[currentIndex], newOrder[currentIndex + 1]] = [newOrder[currentIndex + 1], newOrder[currentIndex]];
         return { ...room, blockOrder: newOrder };
       }
-      
+
       return room;
     }));
   };
@@ -427,14 +523,15 @@ export default function App() {
   const addRow = (roomId: string, blockId: string) => {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
-      const blockSeats = room.seats.filter(s => s.blockId === blockId);
+      const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       const cols = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.col)) + 1 : 4;
       const newRowIdx = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.row)) + 1 : 0;
-      
+
+      const stamp = Date.now();
       const newSeats: Seat[] = [];
       for (let c = 0; c < cols; c++) {
         newSeats.push({
-          id: `${room.id}-${blockId}-${newRowIdx}-${c}-${Date.now()}`,
+          id: `${room.id}-${blockId}-${newRowIdx}-${c}-${stamp}`,
           row: newRowIdx,
           col: c,
           isActive: true,
@@ -448,24 +545,26 @@ export default function App() {
   const removeRow = (roomId: string, blockId: string) => {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
-      const blockSeats = room.seats.filter(s => s.blockId === blockId);
+      const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
+      if (blockSeats.length === 0) return room;
       const maxRow = Math.max(...blockSeats.map(s => s.row));
       if (maxRow < 0) return room;
-      return { ...room, seats: room.seats.filter(s => !(s.blockId === blockId && s.row === maxRow)) };
+      return { ...room, seats: room.seats.filter(s => !(getSeatBlockId(s) === blockId && s.row === maxRow)) };
     }));
   };
 
   const addCol = (roomId: string, blockId: string) => {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
-      const blockSeats = room.seats.filter(s => s.blockId === blockId);
+      const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       const rows = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.row)) + 1 : 4;
       const newColIdx = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.col)) + 1 : 0;
-      
+
+      const stamp = Date.now();
       const newSeats: Seat[] = [];
       for (let r = 0; r < rows; r++) {
         newSeats.push({
-          id: `${room.id}-${blockId}-${r}-${newColIdx}-${Date.now()}`,
+          id: `${room.id}-${blockId}-${r}-${newColIdx}-${stamp}`,
           row: r,
           col: newColIdx,
           isActive: true,
@@ -479,20 +578,21 @@ export default function App() {
   const removeCol = (roomId: string, blockId: string) => {
     setRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
-      const blockSeats = room.seats.filter(s => s.blockId === blockId);
+      const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
+      if (blockSeats.length === 0) return room;
       const maxCol = Math.max(...blockSeats.map(s => s.col));
       if (maxCol < 0) return room;
-      return { ...room, seats: room.seats.filter(s => !(s.blockId === blockId && s.col === maxCol)) };
+      return { ...room, seats: room.seats.filter(s => !(getSeatBlockId(s) === blockId && s.col === maxCol)) };
     }));
   };
 
   const addRoom = () => {
     const newRoomName = window.prompt("Nom de la nouvelle salle :");
-    if (!newRoomName) return;
+    if (!newRoomName?.trim()) return;
     const newRoomId = `room-${Date.now()}`;
     const newRoom: RoomLayout = {
       id: newRoomId,
-      name: newRoomName,
+      name: newRoomName.trim(),
       seats: []
     };
     setRooms(prev => [...prev, newRoom]);
@@ -501,14 +601,16 @@ export default function App() {
   };
 
   const removeRoom = (roomId: string) => {
+    if (rooms.length <= 1) return;
     if (!window.confirm("Supprimer cette salle ?")) return;
-    setRooms(prev => prev.filter(r => r.id !== roomId));
+    const remaining = rooms.filter(r => r.id !== roomId);
+    setRooms(remaining);
     if (activeRoomId === roomId) {
-      setActiveRoomId(rooms[0]?.id || '');
+      setActiveRoomId(remaining[0]?.id || '');
     }
   };
 
-  const activeRoom = useMemo(() => 
+  const activeRoom = useMemo(() =>
     rooms.find(r => r.id === activeRoomId) || rooms[0],
     [rooms, activeRoomId]
   );
@@ -528,38 +630,65 @@ export default function App() {
   }, [rooms]);
 
   const handleSaveProposal = () => {
-    if (!proposalName.trim()) return;
+    const trimmedName = proposalName.trim();
+    if (!trimmedName) return;
 
     const newProposal: SavedProposal = {
       id: Date.now().toString(),
-      name: proposalName,
+      name: trimmedName,
       timestamp: new Date().toLocaleString(),
       roomData: rooms.reduce((acc, room) => {
-        acc[room.id] = room.seats.map(s => s.isActive);
+        const seatMap: Record<string, boolean> = {};
+        room.seats.forEach(s => {
+          seatMap[s.id] = s.isActive;
+        });
+        acc[room.id] = seatMap;
         return acc;
-      }, {} as Record<string, boolean[]>)
+      }, {} as Record<string, ProposalRoomSeats>)
     };
 
     saveProposals([newProposal, ...proposals]);
     setProposalName('');
+    showToast(`Proposition "${trimmedName}" enregistrée.`, 'success');
   };
 
   const loadProposal = (proposal: SavedProposal) => {
     setRooms(prevRooms => prevRooms.map(room => {
       const savedData = proposal.roomData[room.id];
       if (!savedData) return room;
+      if (Array.isArray(savedData)) {
+        return {
+          ...room,
+          seats: room.seats.map((seat, index) => ({
+            ...seat,
+            isActive: savedData[index] ?? seat.isActive
+          }))
+        };
+      }
       return {
         ...room,
-        seats: room.seats.map((seat, index) => ({
+        seats: room.seats.map(seat => ({
           ...seat,
-          isActive: savedData[index] ?? seat.isActive
+          isActive: savedData[seat.id] ?? seat.isActive
         }))
       };
     }));
     setShowSaved(false);
+    showToast(`Proposition "${proposal.name}" appliquée.`, 'info');
   };
 
   const deleteProposal = (id: string) => {
+    if (DEFAULT_PROPOSAL_IDS.has(id)) {
+      try {
+        const raw = localStorage.getItem(DISMISSED_DEFAULTS_KEY);
+        const list: string[] = raw ? JSON.parse(raw) : [];
+        if (!list.includes(id)) {
+          safeSetStorage(DISMISSED_DEFAULTS_KEY, JSON.stringify([...list, id]));
+        }
+      } catch {
+        safeSetStorage(DISMISSED_DEFAULTS_KEY, JSON.stringify([id]));
+      }
+    }
     saveProposals(proposals.filter(p => p.id !== id));
   };
 
@@ -578,7 +707,7 @@ export default function App() {
       return;
     }
     const dataStr = JSON.stringify(proposals, null, 2);
-    const dataUri = 'data:application/json;charset=utf-8,'+ encodeURIComponent(dataStr);
+    const dataUri = 'data:application/json;charset=utf-8,' + encodeURIComponent(dataStr);
     const exportFileDefaultName = `exam-proposals-${new Date().toISOString().split('T')[0]}.json`;
 
     const linkElement = document.createElement('a');
@@ -597,19 +726,29 @@ export default function App() {
         const content = e.target?.result;
         if (typeof content === 'string') {
           const parsed = JSON.parse(content);
-          if (Array.isArray(parsed)) {
-            setProposals(prev => {
-              // Filtrer pour éviter les doublons par ID si nécessaire, ou simplement concaténer
-              const existingIds = new Set(prev.map(p => p.id));
-              const newItems = parsed.filter(p => !existingIds.has(p.id));
-              const updated = [...prev, ...newItems];
-              localStorage.setItem('exam_proposals', JSON.stringify(updated));
-              return updated;
-            });
-            showToast(`${parsed.length} propositions importées avec succès.`, 'success');
-          } else {
+          if (!Array.isArray(parsed)) {
             showToast("Format JSON invalide. Il doit s'agir d'une liste de propositions.", 'error');
+            return;
           }
+
+          const validItems = parsed.filter(isValidProposal);
+          if (validItems.length === 0) {
+            showToast('Aucune proposition valide trouvée dans le fichier JSON.', 'error');
+            return;
+          }
+
+          const existingIds = new Set(proposals.map(p => p.id));
+          const newItems = validItems.filter(p => !existingIds.has(p.id));
+          if (newItems.length === 0) {
+            showToast('Toutes les propositions de ce fichier existent déjà.', 'info');
+            return;
+          }
+
+          const updated = [...proposals, ...newItems];
+          saveProposals(updated);
+          const skippedCount = parsed.length - validItems.length;
+          const suffix = skippedCount > 0 ? ` (${skippedCount} ignorée(s))` : '';
+          showToast(`${newItems.length} proposition(s) importée(s) avec succès.${suffix}`, 'success');
         }
       } catch (err) {
         console.error('Failed to parse JSON', err);
@@ -623,38 +762,65 @@ export default function App() {
 
   const renderGridWithNumbers = (room: RoomLayout) => {
     let globalOffset = 0;
-    
+
     for (const r of rooms) {
       if (r.id === room.id) break;
       globalOffset += r.seats.filter(s => s.isActive && !s.isHidden).length;
     }
-    
+
+    const blocksMap = new Map<string, Seat[]>();
+    room.seats.forEach(s => {
+      const bid = getSeatBlockId(s);
+      if (!blocksMap.has(bid)) blocksMap.set(bid, []);
+      blocksMap.get(bid)!.push(s);
+    });
+
+    const blockIds = Array.from(blocksMap.keys());
+    if (room.blockOrder) {
+      blockIds.sort((a, b) => {
+        const indexA = room.blockOrder!.indexOf(a);
+        const indexB = room.blockOrder!.indexOf(b);
+        if (indexA === -1 && indexB === -1) return a.localeCompare(b);
+        if (indexA === -1) return 1;
+        if (indexB === -1) return -1;
+        return indexA - indexB;
+      });
+    } else {
+      blockIds.sort();
+    }
+
+    // Number seats in visual reading order (blockOrder -> row -> col)
     const seatNumbers = new Map<string, number>();
     let counter = globalOffset;
-    
-    room.seats.forEach(seat => {
-      if (seat.isActive && !seat.isHidden) {
-        counter++;
-        seatNumbers.set(seat.id, counter);
+    for (const bid of blockIds) {
+      const sortedBlockSeats = [...blocksMap.get(bid)!].sort((a, b) =>
+        a.row !== b.row ? a.row - b.row : a.col - b.col
+      );
+      for (const seat of sortedBlockSeats) {
+        if (seat.isActive && !seat.isHidden) {
+          counter++;
+          seatNumbers.set(seat.id, counter);
+        }
       }
-    });
-    
+    }
+
     const renderBlockWithNumbers = (seats: Seat[], cols: number, title?: string, blockId?: string) => {
       const rows = Array.from(new Set(seats.map(s => s.row))).sort((a, b) => a - b);
+      const rowIndexMap = new Map<number, number>(rows.map((r, idx) => [r, idx]));
       const maxCol = seats.length > 0 ? Math.max(0, ...seats.map(s => s.col)) + 1 : cols;
-      
+
       return (
         <div className="flex flex-col gap-2 relative group/block">
           {isEditMode && blockId && (
             <div className="absolute -top-6 left-0 right-0 flex justify-center gap-1 opacity-0 group-hover/block:opacity-100 transition-opacity z-50">
-               <button onClick={() => moveBlock(room.id, blockId, 'left')} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">⬅</button>
-               <button onClick={() => moveBlock(room.id, blockId, 'right')} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">➡</button>
-               <button onClick={() => rotateBlock(room.id, blockId)} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">⟳ Pivoter</button>
-               <button onClick={() => addCol(room.id, blockId)} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">+Col</button>
-               <button onClick={() => removeCol(room.id, blockId)} className="px-1.5 py-0.5 bg-red-500 text-white text-[8px] font-bold rounded shadow-sm">-Col</button>
-               <button onClick={() => addRow(room.id, blockId)} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">+Lig</button>
-               <button onClick={() => removeRow(room.id, blockId)} className="px-1.5 py-0.5 bg-red-500 text-white text-[8px] font-bold rounded shadow-sm">-Lig</button>
-               <button onClick={() => removeBlock(room.id, blockId)} className="px-1.5 py-0.5 bg-red-600 text-white text-[8px] font-bold rounded shadow-sm">Suppr</button>
+              <button onClick={() => moveBlock(room.id, blockId, 'left')} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">⬅</button>
+              <button onClick={() => moveBlock(room.id, blockId, 'right')} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">➡</button>
+              <button onClick={() => rotateBlock(room.id, blockId)} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">⟳ Pivoter</button>
+              <button onClick={() => addCol(room.id, blockId)} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">+Col</button>
+              <button onClick={() => removeCol(room.id, blockId)} className="px-1.5 py-0.5 bg-red-500 text-white text-[8px] font-bold rounded shadow-sm">-Col</button>
+              <button onClick={() => addRow(room.id, blockId)} className="px-1.5 py-0.5 bg-indigo-500 text-white text-[8px] font-bold rounded shadow-sm">+Lig</button>
+              <button onClick={() => removeRow(room.id, blockId)} className="px-1.5 py-0.5 bg-red-500 text-white text-[8px] font-bold rounded shadow-sm">-Lig</button>
+              <button onClick={() => removeBlock(room.id, blockId)} className="px-1.5 py-0.5 bg-red-600 text-white text-[8px] font-bold rounded shadow-sm">Suppr</button>
             </div>
           )}
           {(blockId && (isEditMode || room.blockNames?.[blockId] || title)) && (
@@ -672,9 +838,9 @@ export default function App() {
               </div>
             )
           )}
-          <div 
+          <div
             className="grid gap-x-[10px] gap-y-[6px] items-center"
-            style={{ 
+            style={{
               gridTemplateColumns: `min-content repeat(${Math.max(cols, maxCol)}, min-content)`,
             }}
           >
@@ -698,16 +864,16 @@ export default function App() {
 
             {/* Row Headers (Labels + Toggles) */}
             {rows.map((r, rowIndex) => (
-              <div 
-                key={`row-header-${r}`} 
+              <div
+                key={`row-header-${r}`}
                 className="flex items-center gap-2 pr-2 border-r border-[var(--border-color)] h-5"
-                style={{ 
-                  gridColumn: 1, 
-                  gridRow: rowIndex + (isBatchMode ? 2 : 1) 
+                style={{
+                  gridColumn: 1,
+                  gridRow: rowIndex + (isBatchMode ? 2 : 1)
                 }}
               >
                 {isBatchMode && blockId && (
-                  <button 
+                  <button
                     onClick={() => toggleRow(room.id, blockId, r)}
                     className="w-4 h-4 rounded bg-indigo-500/20 hover:bg-indigo-500 text-[10px] flex items-center justify-center text-white transition-colors shrink-0"
                     title="Sélectionner ligne"
@@ -725,23 +891,23 @@ export default function App() {
             {seats.map(seat => {
               if (seat.isHidden && !isEditMode) return null;
               const seatNumber = (!seat.isHidden && seat.isActive) ? seatNumbers.get(seat.id) : undefined;
-              const rowIndex = rows.indexOf(seat.row);
+              const rowIndex = rowIndexMap.get(seat.row) ?? 0;
               return (
-                <div 
-                  key={seat.id} 
+                <div
+                  key={seat.id}
                   className={`relative ${seat.isHidden ? 'opacity-30 grayscale scale-90' : ''}`}
-                  style={{ 
-                    gridColumn: seat.col + 2, 
-                    gridRow: rowIndex + (isBatchMode ? 2 : 1) 
+                  style={{
+                    gridColumn: seat.col + 2,
+                    gridRow: rowIndex + (isBatchMode ? 2 : 1)
                   }}
                   data-seat-number={seatNumber ?? undefined}
                 >
                   {seatNumber && (
-                    <span className="absolute -top-1 -left-1 text-[8px] font-mono font-black text-white bg-indigo-600 rounded-full w-4 h-4 flex items-center justify-center shadow shadow-indigo-500/40 z-10">
+                    <span className="absolute -top-1 -left-1 text-[8px] font-mono font-black text-white bg-indigo-600 rounded-full w-4 h-4 flex items-center justify-center shadow shadow-indigo-500/40 z-10 pointer-events-none">
                       {seatNumber}
                     </span>
                   )}
-                  <SeatBox seat={seat} onClick={() => toggleSeat(room.id, seat.id)} />
+                  <SeatBox seat={seat} roomId={room.id} onToggle={toggleSeat} />
                 </div>
               );
             })}
@@ -749,29 +915,6 @@ export default function App() {
         </div>
       );
     };
-
-    const regularSeats = room.seats;
-    
-    const blocksMap = new Map<string, Seat[]>();
-    regularSeats.forEach(s => {
-      const bid = s.blockId || 'default';
-      if (!blocksMap.has(bid)) blocksMap.set(bid, []);
-      blocksMap.get(bid)!.push(s);
-    });
-    
-    const blockIds = Array.from(blocksMap.keys());
-    if (room.blockOrder) {
-      blockIds.sort((a, b) => {
-        const indexA = room.blockOrder!.indexOf(a);
-        const indexB = room.blockOrder!.indexOf(b);
-        if (indexA === -1 && indexB === -1) return a.localeCompare(b);
-        if (indexA === -1) return 1;
-        if (indexB === -1) return -1;
-        return indexA - indexB;
-      });
-    } else {
-      blockIds.sort();
-    }
 
     return (
       <div className="flex gap-10">
@@ -787,12 +930,12 @@ export default function App() {
             );
           })}
           {isEditMode && (
-             <div 
-               className="flex items-center justify-center border-2 border-dashed border-[var(--border-color)] rounded-xl p-8 hover:bg-[var(--card-bg)] hover:border-indigo-500/50 cursor-pointer transition-colors" 
-               onClick={() => addBlock(room.id)}
-             >
-               <span className="text-[var(--text-secondary)] font-bold uppercase tracking-widest text-xs">+ Nouveau Bloc</span>
-             </div>
+            <div
+              className="flex items-center justify-center border-2 border-dashed border-[var(--border-color)] rounded-xl p-8 hover:bg-[var(--card-bg)] hover:border-indigo-500/50 cursor-pointer transition-colors"
+              onClick={() => addBlock(room.id)}
+            >
+              <span className="text-[var(--text-secondary)] font-bold uppercase tracking-widest text-xs">+ Nouveau Bloc</span>
+            </div>
           )}
         </div>
       </div>
@@ -834,11 +977,11 @@ export default function App() {
               >
                 <Menu className="w-5 h-5" />
               </button>
-              <div className="bg-indigo-600 p-2 sm:p-3 rounded-xl sm:2xl shadow-lg shadow-indigo-500/30">
+              <div className="bg-indigo-600 p-2 sm:p-3 rounded-xl sm:rounded-2xl shadow-lg shadow-indigo-500/30">
                 <Layout className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
               </div>
               <div>
-                <h1 className="text-xl sm:2xl font-black italic tracking-tighter text-[var(--nav-text-primary)]">EXAMENSIM <span className="text-indigo-600 non-italic">PRO</span></h1>
+                <h1 className="text-xl sm:text-2xl font-black italic tracking-tighter text-[var(--nav-text-primary)]">EXAMENSIM <span className="text-indigo-600 non-italic">PRO</span></h1>
                 <p className="text-[8px] sm:text-[10px] text-[var(--nav-text-secondary)] font-black uppercase tracking-widest mt-0.5">Planning & Capacité</p>
               </div>
             </div>
@@ -929,6 +1072,11 @@ export default function App() {
                 className="bg-transparent px-3 py-1.5 text-xs focus:outline-none w-32 font-medium text-[var(--nav-text-primary)] placeholder-[var(--nav-text-secondary)]"
                 value={proposalName}
                 onChange={(e) => setProposalName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && proposalName.trim()) {
+                    handleSaveProposal();
+                  }
+                }}
               />
               <button 
                 onClick={handleSaveProposal}
@@ -1002,11 +1150,17 @@ export default function App() {
                     className="bg-transparent px-3 py-2 text-xs focus:outline-none flex-1 font-medium text-[var(--nav-text-primary)] placeholder-[var(--nav-text-secondary)]"
                     value={proposalName}
                     onChange={(e) => setProposalName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && proposalName.trim()) {
+                        handleSaveProposal();
+                        setShowMobileActions(false);
+                      }
+                    }}
                   />
                   <button 
                     onClick={() => { handleSaveProposal(); setShowMobileActions(false); }}
                     disabled={!proposalName.trim()}
-                    className="bg-indigo-600 text-white px-4 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest hover:bg-indigo-50 transition-all disabled:opacity-30"
+                    className="bg-indigo-600 text-white px-4 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest hover:bg-indigo-500 transition-all disabled:opacity-30"
                   >
                     OK
                   </button>
@@ -1109,7 +1263,7 @@ export default function App() {
                         <div className="flex justify-between items-start mb-1">
                           <span className="text-xs font-bold text-[var(--nav-text-primary)] truncate pr-6">{p.name}</span>
                           <span className="text-[9px] font-mono font-bold text-indigo-400 shrink-0">
-                            {Object.values(p.roomData).flat().filter(v => v).length}p
+                            {countProposalSeats(p, rooms)}p
                           </span>
                         </div>
                         <span className="text-[9px] text-[var(--nav-text-secondary)] block">{p.timestamp}</span>
@@ -1232,10 +1386,7 @@ export default function App() {
         </section>
 
         {/* Magnifier Overlay */}
-        <Magnifier 
-          enabled={magnifierEnabled} 
-          mousePosition={mousePosition}
-        />
+        <Magnifier enabled={magnifierEnabled} resetKey={activeRoom.id} />
       </main>
 
       {/* Proposals Modal */}
@@ -1305,120 +1456,165 @@ export default function App() {
 }
 
 interface SeatBoxProps {
-  key?: string | number;
   seat: Seat;
-  onClick: () => void;
-  size?: 'sm' | 'md';
+  roomId: string;
+  onToggle: (roomId: string, seatId: string) => void;
 }
 
-const SeatBox = ({ seat, onClick }: SeatBoxProps) => {
+const SeatBox = React.memo(({ seat, roomId, onToggle }: SeatBoxProps) => {
   return (
-    <motion.button
-      whileHover={{ scale: 1.15 }}
-      whileTap={{ scale: 0.9 }}
-      onClick={onClick}
+    <button
+      type="button"
+      onClick={() => onToggle(roomId, seat.id)}
       className={`
-        realistic-seat-container
+        realistic-seat-container active:scale-90
         ${seat.isActive ? 'seat-active' : 'seat-inactive'}
       `}
       title={seat.id}
     >
       <div className="realistic-desk" />
       <div className="realistic-chair" />
-    </motion.button>
+    </button>
   );
-};
+});
+
+SeatBox.displayName = 'SeatBox';
 
 interface MagnifierProps {
   enabled: boolean;
-  mousePosition: { x: number; y: number };
+  resetKey: string;
 }
 
+const MAGNIFIER_CURSOR_URL =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='10' fill='none' stroke='%234f46e5' stroke-width='2'/%3E%3C/svg%3E";
+
 /**
- * Magnifier — zooms the hovered seat-grid-container (avoids Framer Motion conflicts)
- * and shows the seat number inside a floating lens circle.
+ * Magnifier — self-contained RAF-throttled lens that zooms the hovered
+ * seat-grid-container without triggering React re-renders on mousemove.
  */
-const Magnifier = ({ enabled, mousePosition }: MagnifierProps) => {
+const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
   const ZOOM = 2.2;
   const LENS_R = 88; // lens radius in px
 
   const [isOverSeats, setIsOverSeats] = useState(false);
   const [seatLabel, setSeatLabel] = useState<string | null>(null);
-  // Track the currently zoomed container so we can reset it
+  const lensRef = useRef<HTMLDivElement | null>(null);
   const activeContainerRef = useRef<HTMLElement | null>(null);
+  const lastCoordsRef = useRef({ x: -9999, y: -9999 });
 
-  const resetContainer = (el: HTMLElement) => {
+  const resetContainer = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
     el.style.transform = '';
     el.style.transformOrigin = '';
     el.style.transition = '';
     el.style.zIndex = '';
-  };
+  }, []);
+
+  // Reset zoomed container when switching rooms
+  useEffect(() => {
+    resetContainer(activeContainerRef.current);
+    activeContainerRef.current = null;
+    setIsOverSeats(false);
+    setSeatLabel(null);
+  }, [resetKey, resetContainer]);
 
   useEffect(() => {
     if (!enabled) {
-      if (activeContainerRef.current) {
+      resetContainer(activeContainerRef.current);
+      activeContainerRef.current = null;
+      document.body.style.cursor = '';
+      setIsOverSeats(false);
+      setSeatLabel(null);
+      return;
+    }
+
+    let rafId: number | null = null;
+    let pendingEvent: { x: number; y: number } | null = null;
+
+    const processPointer = () => {
+      rafId = null;
+      if (!pendingEvent) return;
+      const { x, y } = pendingEvent;
+      pendingEvent = null;
+      lastCoordsRef.current = { x, y };
+
+      if (lensRef.current) {
+        lensRef.current.style.transform = `translate3d(${x - LENS_R}px, ${y - LENS_R}px, 0)`;
+      }
+
+      const el = document.elementFromPoint(x, y);
+      const isOverSeatArea = el?.closest('.seat-grid-container, .realistic-seat-container') !== null;
+      document.body.style.cursor = isOverSeatArea ? `url("${MAGNIFIER_CURSOR_URL}"), auto` : '';
+
+      const container = el?.closest('.seat-grid-container') as HTMLElement | null;
+
+      if (activeContainerRef.current && activeContainerRef.current !== container) {
         resetContainer(activeContainerRef.current);
         activeContainerRef.current = null;
       }
-      setIsOverSeats(false);
-      setSeatLabel(null);
-      return;
-    }
 
-    const { x, y } = mousePosition;
-    const el = document.elementFromPoint(x, y);
-    const container = el?.closest('.seat-grid-container') as HTMLElement | null;
+      if (!container) {
+        setIsOverSeats(prev => (prev ? false : prev));
+        setSeatLabel(prev => (prev !== null ? null : prev));
+        return;
+      }
 
-    // Reset previous container if we moved to a different one
-    if (activeContainerRef.current && activeContainerRef.current !== container) {
-      resetContainer(activeContainerRef.current);
-      activeContainerRef.current = null;
-    }
+      setIsOverSeats(prev => (prev ? prev : true));
+      activeContainerRef.current = container;
 
-    if (!container) {
-      setIsOverSeats(false);
-      setSeatLabel(null);
-      return;
-    }
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const relX = ((x - rect.left) / rect.width) * 100;
+        const relY = ((y - rect.top) / rect.height) * 100;
+        container.style.transform = `scale(${ZOOM})`;
+        container.style.transformOrigin = `${relX}% ${relY}%`;
+        container.style.transition = 'transform 0.1s ease-out';
+        container.style.zIndex = '50';
+      }
 
-    setIsOverSeats(true);
-    activeContainerRef.current = container;
+      const seatWrapper = el?.closest('[data-seat-number]');
+      const nextLabel = seatWrapper?.getAttribute('data-seat-number') ?? null;
+      setSeatLabel(prev => (prev !== nextLabel ? nextLabel : prev));
+    };
 
-    // Zoom centered on cursor position relative to the container
-    const rect = container.getBoundingClientRect();
-    const relX = ((x - rect.left) / rect.width) * 100;
-    const relY = ((y - rect.top) / rect.height) * 100;
-    container.style.transform = `scale(${ZOOM})`;
-    container.style.transformOrigin = `${relX}% ${relY}%`;
-    container.style.transition = 'transform 0.1s ease-out';
-    container.style.zIndex = '50';
-
-    // Read seat number from nearest data-seat-number ancestor
-    const seatWrapper = el?.closest('[data-seat-number]');
-    setSeatLabel(seatWrapper?.getAttribute('data-seat-number') ?? null);
-  }, [enabled, mousePosition]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (activeContainerRef.current) {
-        resetContainer(activeContainerRef.current);
+    const handleMouseMove = (e: MouseEvent) => {
+      pendingEvent = { x: e.clientX, y: e.clientY };
+      if (rafId === null) {
+        rafId = requestAnimationFrame(processPointer);
       }
     };
-  }, []);
+
+    const handleLeave = () => {
+      resetContainer(activeContainerRef.current);
+      activeContainerRef.current = null;
+      document.body.style.cursor = '';
+      setIsOverSeats(false);
+      setSeatLabel(null);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove, { passive: true });
+    window.addEventListener('blur', handleLeave);
+    document.addEventListener('mouseleave', handleLeave);
+
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('blur', handleLeave);
+      document.removeEventListener('mouseleave', handleLeave);
+      resetContainer(activeContainerRef.current);
+      activeContainerRef.current = null;
+      document.body.style.cursor = '';
+    };
+  }, [enabled, resetContainer]);
 
   if (!enabled || !isOverSeats) return null;
 
   return (
-    <motion.div
-      initial={{ opacity: 0, scale: 0.7 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.7 }}
-      transition={{ duration: 0.12 }}
-      className="fixed pointer-events-none z-[9999] flex items-center justify-center"
+    <div
+      ref={lensRef}
+      className="fixed top-0 left-0 pointer-events-none z-[9999] flex items-center justify-center will-change-transform"
       style={{
-        left: mousePosition.x - LENS_R,
-        top: mousePosition.y - LENS_R,
+        transform: `translate3d(${lastCoordsRef.current.x - LENS_R}px, ${lastCoordsRef.current.y - LENS_R}px, 0)`,
         width: LENS_R * 2,
         height: LENS_R * 2,
       }}
@@ -1456,7 +1652,7 @@ const Magnifier = ({ enabled, mousePosition }: MagnifierProps) => {
           <span className="absolute bottom-5 text-[10px] font-mono text-indigo-400/60">{ZOOM}x</span>
         )}
       </div>
-    </motion.div>
+    </div>
   );
 };
 

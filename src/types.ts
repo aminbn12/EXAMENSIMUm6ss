@@ -20,9 +20,11 @@ export interface RoomLayout {
   blockOrder?: string[];
 }
 
+export type ProposalRoomSeats = boolean[] | Record<string, boolean>;
+
 export interface SavedProposal {
   id: string;
   name: string;
   timestamp: string;
-  roomData: Record<string, boolean[]>; // roomId -> isActive array
+  roomData: Record<string, ProposalRoomSeats>; // roomId -> seatId map (or legacy boolean[])
 }

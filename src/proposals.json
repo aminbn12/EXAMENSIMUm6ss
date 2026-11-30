@@ -366,25 +366,9 @@
         true,
         false,
         false,
-        false,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true
+        false
       ],
       "amphi1": [
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
         false,
         false,
         false,
@@ -639,14 +623,6 @@
         false
       ],
       "amphi2": [
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
         false,
         false,
         false,
@@ -1337,14 +1313,6 @@
         true,
         false,
         false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
         false
       ],
       "amphi1": [
@@ -1599,15 +1567,7 @@
         false,
         false,
         false,
-        true,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false
+        true
       ],
       "amphi2": [
         true,
@@ -1861,15 +1821,7 @@
         false,
         false,
         false,
-        true,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false
+        true
       ],
       "polyvalente": [
         false,
@@ -2308,15 +2260,7 @@
         true,
         false,
         false,
-        false,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true,
-        true
+        false
       ],
       "amphi1": [
         true,
@@ -2570,15 +2514,7 @@
         false,
         false,
         false,
-        true,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false
+        true
       ],
       "amphi2": [
         true,
@@ -2832,15 +2768,7 @@
         false,
         false,
         false,
-        true,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false
+        true
       ],
       "polyvalente": [
         true,
