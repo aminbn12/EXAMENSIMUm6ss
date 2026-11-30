@@ -26,16 +26,46 @@ import {
   Settings,
   Search,
   FileText,
-  FileDown
+  FileDown,
+  Undo2,
+  Redo2,
+  SlidersHorizontal,
+  Sparkles,
+  Accessibility,
+  Save,
+  Pencil
 } from 'lucide-react';
 import { INITIAL_ROOMS } from './constants';
-import { RoomLayout, Seat, SavedProposal, ProposalRoomSeats } from './types';
+import {
+  RoomLayout,
+  Seat,
+  SavedProposal,
+  ProposalRoomSeats,
+  ExamGroup,
+  ExamSessionInfo,
+  Student
+} from './types';
 import DEFAULT_PROPOSALS from './proposals.json';
+import {
+  AssignmentStrategy,
+  DEFAULT_EXAM_GROUPS,
+  DEFAULT_SESSION_INFO,
+  GroupMixMode,
+  RoomPresetType,
+  applyGroupMixToRoom,
+  applyPresetToRoom,
+  assignStudentsToRooms,
+  computeSupervisorsCount,
+  exportAssignmentsToCsv,
+  fillExactSeatsInRoom,
+  getSeatBlockId,
+  parseStudentsCsv
+} from './utils/examLogic';
+import { ExamToolsModal, PaintTool } from './components/ExamToolsModal';
 
 const DISMISSED_DEFAULTS_KEY = 'exam_dismissed_defaults';
 const DEFAULT_PROPOSAL_IDS = new Set((DEFAULT_PROPOSALS as SavedProposal[]).map(p => p.id));
-
-const getSeatBlockId = (seat: Seat): string => seat.blockId || 'default';
+const MAX_HISTORY = 40;
 
 const safeSetStorage = (key: string, value: string) => {
   try {
@@ -228,10 +258,167 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(window.innerWidth > 1024);
   const [isHeaderVisible, setIsHeaderVisible] = useState(true);
   const [showMobileActions, setShowMobileActions] = useState(false);
+  const [showExamTools, setShowExamTools] = useState<false | 'session' | 'groups' | 'students'>(false);
+  const [showPresetsMenu, setShowPresetsMenu] = useState(false);
+
+  // Undo / Redo history for room layouts
+  const [history, setHistory] = useState<{ past: RoomLayout[][]; future: RoomLayout[][] }>({
+    past: [],
+    future: [],
+  });
+
+  // Session info, groups, students & brush paint tool
+  const [sessionInfo, setSessionInfo] = useState<ExamSessionInfo>(() => {
+    try {
+      const saved = localStorage.getItem('exam_session_info');
+      if (saved) return { ...DEFAULT_SESSION_INFO, ...JSON.parse(saved) };
+    } catch {}
+    return DEFAULT_SESSION_INFO;
+  });
+
+  const [groups, setGroups] = useState<ExamGroup[]>(() => {
+    try {
+      const saved = localStorage.getItem('exam_groups');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return DEFAULT_EXAM_GROUPS;
+  });
+
+  const [students, setStudents] = useState<Student[]>(() => {
+    try {
+      const saved = localStorage.getItem('exam_students');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+
+  const [assignmentStrategy, setAssignmentStrategy] = useState<AssignmentStrategy>('alphabetical');
+  const [assignmentSeed, setAssignmentSeed] = useState(0);
+  const [paintTool, setPaintTool] = useState<PaintTool>({ kind: 'toggle' });
 
   const toastTimerRef = useRef<number | null>(null);
   const isEditModeRef = useRef(isEditMode);
   isEditModeRef.current = isEditMode;
+  const paintToolRef = useRef(paintTool);
+  paintToolRef.current = paintTool;
+  const roomsRef = useRef(rooms);
+  roomsRef.current = rooms;
+
+  type DragPaintState =
+    | { roomId: string; mode: 'hide'; targetValue: boolean }
+    | { roomId: string; mode: 'active'; targetValue: boolean }
+    | { roomId: string; mode: 'pmr'; targetValue: boolean }
+    | { roomId: string; mode: 'group'; targetGroupId: string | undefined };
+
+  const dragPaintRef = useRef<DragPaintState | null>(null);
+
+  const commitRooms = useCallback((updater: (prev: RoomLayout[]) => RoomLayout[]) => {
+    setRooms(prev => {
+      const next = updater(prev);
+      if (next === prev) return prev;
+      setHistory(h => ({
+        past: [...h.past.slice(-(MAX_HISTORY - 1)), prev],
+        future: [],
+      }));
+      return next;
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setHistory(h => {
+      if (h.past.length === 0) return h;
+      const previous = h.past[h.past.length - 1];
+      const current = roomsRef.current;
+      setRooms(previous);
+      return {
+        past: h.past.slice(0, -1),
+        future: [current, ...h.future.slice(0, MAX_HISTORY - 1)],
+      };
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistory(h => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0];
+      const current = roomsRef.current;
+      setRooms(next);
+      return {
+        past: [...h.past.slice(-(MAX_HISTORY - 1)), current],
+        future: h.future.slice(1),
+      };
+    });
+  }, []);
+
+  // Persist sessionInfo, groups, students
+  useEffect(() => {
+    safeSetStorage('exam_session_info', JSON.stringify(sessionInfo));
+  }, [sessionInfo]);
+
+  useEffect(() => {
+    safeSetStorage('exam_groups', JSON.stringify(groups));
+  }, [groups]);
+
+  useEffect(() => {
+    safeSetStorage('exam_students', JSON.stringify(students));
+  }, [students]);
+
+  // Global keyboard shortcuts (Ctrl+Z, Ctrl+Y, Escape) & mouseup for drag painting
+  useEffect(() => {
+    const onMouseUp = () => {
+      dragPaintRef.current = null;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowSaved(false);
+        setShowExamTools(false);
+        setShowPresetsMenu(false);
+        setShowMobileActions(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
+      if (isInput) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [handleUndo, handleRedo]);
+
+  // Compute student-to-seat assignments in real time
+  const assignments = useMemo(() => {
+    if (students.length === 0) return {};
+    void assignmentSeed;
+    return assignStudentsToRooms(rooms, students, assignmentStrategy);
+  }, [rooms, students, assignmentStrategy, assignmentSeed]);
+
+  const groupColorMap = useMemo(() => {
+    const map = new Map<string, ExamGroup>();
+    groups.forEach(g => map.set(g.id, g));
+    return map;
+  }, [groups]);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     if (toastTimerRef.current !== null) {
@@ -311,27 +498,71 @@ export default function App() {
     safeSetStorage('exam_proposals', JSON.stringify(newProposals));
   };
 
-  const toggleSeat = useCallback((roomId: string, seatId: string) => {
+  const applyPaintToSeat = (seat: Seat, state: DragPaintState): Seat => {
+    if (state.mode === 'hide') {
+      return seat.isHidden === state.targetValue ? seat : { ...seat, isHidden: state.targetValue };
+    }
+    if (state.mode === 'active') {
+      return seat.isActive === state.targetValue ? seat : { ...seat, isActive: state.targetValue };
+    }
+    if (state.mode === 'pmr') {
+      if (state.targetValue) {
+        return { ...seat, isActive: true, isPmr: true };
+      }
+      return seat.isPmr ? { ...seat, isPmr: false } : seat;
+    }
+    // group paint
+    if (state.targetGroupId) {
+      return { ...seat, isActive: true, groupId: state.targetGroupId };
+    }
+    return seat.groupId ? { ...seat, groupId: undefined } : seat;
+  };
+
+  const handleSeatMouseDown = useCallback((roomId: string, seat: Seat) => {
     const editMode = isEditModeRef.current;
-    setRooms(prevRooms => prevRooms.map(room => {
-      if (room.id !== roomId) return room;
-      return {
-        ...room,
-        seats: room.seats.map(seat => {
-          if (seat.id === seatId) {
-            if (editMode) {
-              return { ...seat, isHidden: !seat.isHidden };
-            }
-            return { ...seat, isActive: !seat.isActive };
-          }
-          return seat;
-        })
-      };
-    }));
+    const tool = paintToolRef.current;
+
+    let dragState: DragPaintState;
+    if (editMode) {
+      dragState = { roomId, mode: 'hide', targetValue: !seat.isHidden };
+    } else if (tool.kind === 'pmr') {
+      dragState = { roomId, mode: 'pmr', targetValue: !seat.isPmr };
+    } else if (tool.kind === 'group') {
+      const nextGroupId = seat.isActive && seat.groupId === tool.groupId ? undefined : tool.groupId;
+      dragState = { roomId, mode: 'group', targetGroupId: nextGroupId };
+    } else {
+      dragState = { roomId, mode: 'active', targetValue: !seat.isActive };
+    }
+
+    dragPaintRef.current = dragState;
+    commitRooms(prevRooms =>
+      prevRooms.map(room => {
+        if (room.id !== roomId) return room;
+        return {
+          ...room,
+          seats: room.seats.map(s => (s.id === seat.id ? applyPaintToSeat(s, dragState) : s)),
+        };
+      })
+    );
+  }, [commitRooms]);
+
+  const handleSeatMouseEnter = useCallback((roomId: string, seatId: string) => {
+    const dragState = dragPaintRef.current;
+    if (!dragState || dragState.roomId !== roomId) return;
+
+    setRooms(prevRooms =>
+      prevRooms.map(room => {
+        if (room.id !== roomId) return room;
+        return {
+          ...room,
+          seats: room.seats.map(s => (s.id === seatId ? applyPaintToSeat(s, dragState) : s)),
+        };
+      })
+    );
   }, []);
 
   const toggleRow = (roomId: string, blockId: string, row: number) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats
         .filter(s => getSeatBlockId(s) === blockId && s.row === row && !s.isHidden)
@@ -368,7 +599,7 @@ export default function App() {
   };
 
   const toggleCol = (roomId: string, blockId: string, col: number) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats
         .filter(s => getSeatBlockId(s) === blockId && s.col === col && !s.isHidden)
@@ -405,7 +636,14 @@ export default function App() {
   };
 
   const setAllSeats = (roomId: string, isActive: boolean) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    if (!isActive) {
+      const targetRoom = rooms.find(r => r.id === roomId);
+      const activeCount = targetRoom?.seats.filter(s => s.isActive && !s.isHidden).length || 0;
+      if (activeCount > 0 && !window.confirm(`Désactiver toutes les ${activeCount} places de "${targetRoom?.name}" ?`)) {
+        return;
+      }
+    }
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       return {
         ...room,
@@ -414,8 +652,66 @@ export default function App() {
     }));
   };
 
+  const handleApplyPreset = (roomId: string, preset: RoomPresetType) => {
+    commitRooms(prevRooms => prevRooms.map(room => (room.id === roomId ? applyPresetToRoom(room, preset) : room)));
+    setShowPresetsMenu(false);
+    const labels: Record<RoomPresetType, string> = {
+      checkerboard: 'Quinconce (Damier)',
+      'checkerboard-alt': 'Quinconce inversé',
+      'alt-cols': '1 colonne sur 2',
+      'alt-rows': '1 rangée sur 2',
+    };
+    showToast(`Disposition "${labels[preset]}" appliquée.`, 'info');
+  };
+
+  const handleFillExactCount = (roomId: string) => {
+    const room = rooms.find(r => r.id === roomId);
+    if (!room) return;
+    const maxSeats = room.seats.filter(s => !s.isHidden).length;
+    const raw = window.prompt(`Nombre exact de places à activer dans "${room.name}" (max ${maxSeats}) :`, String(Math.min(50, maxSeats)));
+    if (raw === null) return;
+    const n = parseInt(raw, 10);
+    if (Number.isNaN(n) || n < 0) {
+      showToast('Nombre invalide.', 'error');
+      return;
+    }
+    const spaced = window.confirm('Espacer les places en quinconce en priorité ?\n(OK = Espacé anti-triche, Annuler = Contigu)');
+    commitRooms(prevRooms => prevRooms.map(r => (r.id === roomId ? fillExactSeatsInRoom(r, n, spaced) : r)));
+    setShowPresetsMenu(false);
+    showToast(`${Math.min(n, maxSeats)} place(s) activée(s) dans "${room.name}".`, 'success');
+  };
+
+  const handleApplyGroupMix = (groupIds: string[], mode: GroupMixMode, scope: 'active' | 'all') => {
+    if (groupIds.length === 0) return;
+    commitRooms(prevRooms =>
+      prevRooms.map(room => {
+        if (scope === 'active' && room.id !== activeRoomId) return room;
+        return applyGroupMixToRoom(room, groupIds, mode);
+      })
+    );
+    showToast(
+      scope === 'all'
+        ? 'Brassage anti-triche appliqué à toutes les salles.'
+        : `Brassage anti-triche appliqué à "${activeRoom?.name}".`,
+      'success'
+    );
+  };
+
+  const handleClearSeatGroups = (scope: 'active' | 'all') => {
+    commitRooms(prevRooms =>
+      prevRooms.map(room => {
+        if (scope === 'active' && room.id !== activeRoomId) return room;
+        return {
+          ...room,
+          seats: room.seats.map(s => (s.groupId ? { ...s, groupId: undefined } : s)),
+        };
+      })
+    );
+    showToast('Couleurs de groupes effacées.', 'info');
+  };
+
   const addBlock = (roomId: string) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const newBlockId = `bloc${Date.now()}`;
       const newSeats: Seat[] = [];
@@ -437,7 +733,7 @@ export default function App() {
 
   const removeBlock = (roomId: string, blockId: string) => {
     if (!window.confirm("Supprimer ce bloc entier ?")) return;
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const nextBlockNames = room.blockNames ? { ...room.blockNames } : undefined;
       if (nextBlockNames) delete nextBlockNames[blockId];
@@ -452,7 +748,7 @@ export default function App() {
   };
 
   const rotateBlock = (roomId: string, blockId: string) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       if (blockSeats.length === 0) return room;
@@ -463,7 +759,6 @@ export default function App() {
         ...room,
         seats: room.seats.map(seat => {
           if (getSeatBlockId(seat) === blockId) {
-            // Rotate 90 degrees clockwise
             return {
               ...seat,
               row: seat.col,
@@ -490,7 +785,7 @@ export default function App() {
   };
 
   const moveBlock = (roomId: string, blockId: string, direction: 'left' | 'right') => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
 
       const currentBlocks = new Set(room.seats.map(getSeatBlockId));
@@ -499,7 +794,6 @@ export default function App() {
         : Array.from(currentBlocks).sort();
       const order = [...baseOrder];
 
-      // Ensure all current blocks are present without mutating state
       currentBlocks.forEach(b => {
         if (!order.includes(b)) order.push(b);
       });
@@ -524,7 +818,7 @@ export default function App() {
   };
 
   const addRow = (roomId: string, blockId: string) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       const cols = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.col)) + 1 : 4;
@@ -546,7 +840,7 @@ export default function App() {
   };
 
   const removeRow = (roomId: string, blockId: string) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       if (blockSeats.length === 0) return room;
@@ -557,7 +851,7 @@ export default function App() {
   };
 
   const addCol = (roomId: string, blockId: string) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       const rows = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.row)) + 1 : 4;
@@ -579,7 +873,7 @@ export default function App() {
   };
 
   const removeCol = (roomId: string, blockId: string) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       if (room.id !== roomId) return room;
       const blockSeats = room.seats.filter(s => getSeatBlockId(s) === blockId);
       if (blockSeats.length === 0) return room;
@@ -598,16 +892,40 @@ export default function App() {
       name: newRoomName.trim(),
       seats: []
     };
-    setRooms(prev => [...prev, newRoom]);
+    commitRooms(prev => [...prev, newRoom]);
     setActiveRoomId(newRoomId);
     setIsEditMode(true);
+  };
+
+  const renameRoom = (roomId: string) => {
+    const target = rooms.find(r => r.id === roomId);
+    if (!target) return;
+    const nextName = window.prompt('Nouveau nom de la salle :', target.name);
+    if (!nextName?.trim() || nextName.trim() === target.name) return;
+    commitRooms(prev => prev.map(r => (r.id === roomId ? { ...r, name: nextName.trim() } : r)));
+    showToast(`Salle renommée en "${nextName.trim()}".`, 'success');
+  };
+
+  const toggleRoomStage = (roomId: string) => {
+    commitRooms(prev =>
+      prev.map(r => (r.id === roomId ? { ...r, showStage: r.showStage === false ? true : false } : r))
+    );
+  };
+
+  const resetDefaultRooms = () => {
+    if (!window.confirm('Réinitialiser toutes les salles à leur géométrie par défaut ? Vos modifications de structure seront perdues.')) {
+      return;
+    }
+    commitRooms(() => INITIAL_ROOMS.map(r => ({ ...r, seats: r.seats.map(s => ({ ...s })) })));
+    setActiveRoomId(INITIAL_ROOMS[0].id);
+    showToast('Salles réinitialisées aux valeurs par défaut.', 'info');
   };
 
   const removeRoom = (roomId: string) => {
     if (rooms.length <= 1) return;
     if (!window.confirm("Supprimer cette salle ?")) return;
     const remaining = rooms.filter(r => r.id !== roomId);
-    setRooms(remaining);
+    commitRooms(() => remaining);
     if (activeRoomId === roomId) {
       setActiveRoomId(remaining[0]?.id || '');
     }
@@ -619,53 +937,105 @@ export default function App() {
   );
 
   const stats = useMemo(() => {
-    const roomStats = rooms.map(room => ({
-      id: room.id,
-      name: room.name,
-      total: room.seats.filter(s => !s.isHidden).length,
-      active: room.seats.filter(s => s.isActive && !s.isHidden).length
-    }));
+    const roomStats = rooms.map(room => {
+      const active = room.seats.filter(s => s.isActive && !s.isHidden).length;
+      return {
+        id: room.id,
+        name: room.name,
+        total: room.seats.filter(s => !s.isHidden).length,
+        active,
+        supervisors: computeSupervisorsCount(
+          active,
+          sessionInfo.supervisorRatio,
+          sessionInfo.minSupervisors
+        ),
+      };
+    });
 
     const totalCapacity = roomStats.reduce((acc, curr) => acc + curr.active, 0);
     const totalPossible = roomStats.reduce((acc, curr) => acc + curr.total, 0);
+    const totalSupervisors = roomStats.reduce((acc, curr) => acc + curr.supervisors, 0);
 
-    return { roomStats, totalCapacity, totalPossible };
-  }, [rooms]);
+    return { roomStats, totalCapacity, totalPossible, totalSupervisors };
+  }, [rooms, sessionInfo.supervisorRatio, sessionInfo.minSupervisors]);
+
+  const buildProposalPayload = (id: string, name: string): SavedProposal => {
+    const roomData: Record<string, ProposalRoomSeats> = {};
+    const seatGroups: Record<string, Record<string, string>> = {};
+    const seatPmr: Record<string, Record<string, boolean>> = {};
+
+    rooms.forEach(room => {
+      const seatMap: Record<string, boolean> = {};
+      const gMap: Record<string, string> = {};
+      const pMap: Record<string, boolean> = {};
+      room.seats.forEach(s => {
+        seatMap[s.id] = s.isActive;
+        if (s.groupId) gMap[s.id] = s.groupId;
+        if (s.isPmr) pMap[s.id] = true;
+      });
+      roomData[room.id] = seatMap;
+      if (Object.keys(gMap).length > 0) seatGroups[room.id] = gMap;
+      if (Object.keys(pMap).length > 0) seatPmr[room.id] = pMap;
+    });
+
+    return {
+      id,
+      name,
+      timestamp: new Date().toLocaleString(),
+      roomData,
+      seatGroups: Object.keys(seatGroups).length > 0 ? seatGroups : undefined,
+      seatPmr: Object.keys(seatPmr).length > 0 ? seatPmr : undefined,
+      groups,
+      sessionInfo,
+    };
+  };
 
   const handleSaveProposal = () => {
     const trimmedName = proposalName.trim();
     if (!trimmedName) return;
 
-    const newProposal: SavedProposal = {
-      id: Date.now().toString(),
-      name: trimmedName,
-      timestamp: new Date().toLocaleString(),
-      roomData: rooms.reduce((acc, room) => {
-        const seatMap: Record<string, boolean> = {};
-        room.seats.forEach(s => {
-          seatMap[s.id] = s.isActive;
-        });
-        acc[room.id] = seatMap;
-        return acc;
-      }, {} as Record<string, ProposalRoomSeats>)
-    };
-
+    const newProposal = buildProposalPayload(Date.now().toString(), trimmedName);
     saveProposals([newProposal, ...proposals]);
     setActiveProposalName(trimmedName);
     setProposalName('');
     showToast(`Proposition "${trimmedName}" enregistrée.`, 'success');
   };
 
+  const updateExistingProposal = (id: string) => {
+    const existing = proposals.find(p => p.id === id);
+    if (!existing) return;
+    if (!window.confirm(`Mettre à jour "${existing.name}" avec le planning actuel ?`)) return;
+    const updated = buildProposalPayload(existing.id, existing.name);
+    saveProposals(proposals.map(p => (p.id === id ? updated : p)));
+    setActiveProposalName(existing.name);
+    showToast(`Proposition "${existing.name}" mise à jour.`, 'success');
+  };
+
+  const renameProposal = (id: string) => {
+    const existing = proposals.find(p => p.id === id);
+    if (!existing) return;
+    const nextName = window.prompt('Nouveau nom de la proposition :', existing.name);
+    if (!nextName?.trim() || nextName.trim() === existing.name) return;
+    saveProposals(proposals.map(p => (p.id === id ? { ...p, name: nextName.trim() } : p)));
+    if (activeProposalName === existing.name) setActiveProposalName(nextName.trim());
+    showToast(`Proposition renommée en "${nextName.trim()}".`, 'success');
+  };
+
   const loadProposal = (proposal: SavedProposal) => {
-    setRooms(prevRooms => prevRooms.map(room => {
+    commitRooms(prevRooms => prevRooms.map(room => {
       const savedData = proposal.roomData[room.id];
+      const savedGroups = proposal.seatGroups?.[room.id];
+      const savedPmr = proposal.seatPmr?.[room.id];
       if (!savedData) return room;
+
       if (Array.isArray(savedData)) {
         return {
           ...room,
           seats: room.seats.map((seat, index) => ({
             ...seat,
-            isActive: savedData[index] ?? seat.isActive
+            isActive: savedData[index] ?? seat.isActive,
+            groupId: savedGroups?.[seat.id],
+            isPmr: savedPmr?.[seat.id] || false,
           }))
         };
       }
@@ -673,16 +1043,27 @@ export default function App() {
         ...room,
         seats: room.seats.map(seat => ({
           ...seat,
-          isActive: savedData[seat.id] ?? seat.isActive
+          isActive: savedData[seat.id] ?? seat.isActive,
+          groupId: savedGroups?.[seat.id],
+          isPmr: savedPmr?.[seat.id] || false,
         }))
       };
     }));
+    if (proposal.groups && proposal.groups.length > 0) {
+      setGroups(proposal.groups);
+    }
+    if (proposal.sessionInfo) {
+      setSessionInfo(prev => ({ ...prev, ...proposal.sessionInfo }));
+    }
     setActiveProposalName(proposal.name);
     setShowSaved(false);
     showToast(`Proposition "${proposal.name}" appliquée.`, 'info');
   };
 
   const deleteProposal = (id: string) => {
+    const existing = proposals.find(p => p.id === id);
+    if (!window.confirm(`Supprimer la configuration "${existing?.name || ''}" ?`)) return;
+
     if (DEFAULT_PROPOSAL_IDS.has(id)) {
       try {
         const raw = localStorage.getItem(DISMISSED_DEFAULTS_KEY);
@@ -698,21 +1079,78 @@ export default function App() {
   };
 
   const handleNewProposal = () => {
-    // Reset all seats in all rooms to active
-    setRooms(prevRooms => prevRooms.map(room => ({
+    if (!window.confirm('Réinitialiser toutes les places actives sur toutes les salles ?')) return;
+    commitRooms(prevRooms => prevRooms.map(room => ({
       ...room,
-      seats: room.seats.map(seat => ({ ...seat, isActive: true }))
+      seats: room.seats.map(seat => ({ ...seat, isActive: true, groupId: undefined, isPmr: false }))
     })));
     setProposalName('');
     setActiveProposalName('');
+    showToast('Nouveau planning initialisé.', 'info');
+  };
+
+  const handleImportStudentsText = (raw: string) => {
+    const parsed = parseStudentsCsv(raw);
+    if (parsed.length === 0) {
+      showToast('Aucun étudiant reconnu dans le texte/fichier.', 'error');
+      return;
+    }
+    setStudents(parsed);
+    setAssignmentSeed(s => s + 1);
+    showToast(`${parsed.length} étudiant(s) importé(s) et affecté(s).`, 'success');
+  };
+
+  const handleReassignStudents = (strategy?: AssignmentStrategy) => {
+    if (strategy) setAssignmentStrategy(strategy);
+    setAssignmentSeed(s => s + 1);
+    showToast('Répartition des étudiants mise à jour.', 'info');
+  };
+
+  const handleClearStudents = () => {
+    if (!window.confirm('Effacer la liste des étudiants importés ?')) return;
+    setStudents([]);
+    showToast('Liste des étudiants vidée.', 'info');
+  };
+
+  const handleExportAssignmentsCsv = () => {
+    const csv = exportAssignmentsToCsv(rooms, assignments, groups);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `repartition-examen-${new Date().toISOString().split('T')[0]}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showToast('Répartition CSV téléchargée.', 'success');
+  };
+
+  const handleExportAttendancePdf = async () => {
+    try {
+      const { exportAttendanceSheetsToPdf } = await import('./utils/pdfExport');
+      exportAttendanceSheetsToPdf(rooms, assignments, {
+        proposalTitle: proposalName.trim() || activeProposalName || undefined,
+        sessionInfo,
+        groups,
+      });
+      showToast("Feuilles d'émargement PDF téléchargées.", 'success');
+    } catch (err) {
+      console.error('Failed to export attendance PDF:', err);
+      showToast(
+        err instanceof Error ? err.message : "Erreur lors de la génération de l'émargement PDF.",
+        'error'
+      );
+    }
   };
 
   const handleExportRoomPdf = async () => {
     if (!activeRoom) return;
     try {
       const { exportRoomToPdf } = await import('./utils/pdfExport');
-      const title = proposalName.trim() || activeProposalName || undefined;
-      exportRoomToPdf(rooms, activeRoom, title);
+      exportRoomToPdf(rooms, activeRoom, {
+        proposalTitle: proposalName.trim() || activeProposalName || undefined,
+        sessionInfo,
+        groups,
+      });
       showToast(`Plan PDF de "${activeRoom.name}" téléchargé.`, 'success');
     } catch (err) {
       console.error('Failed to export room PDF:', err);
@@ -723,8 +1161,11 @@ export default function App() {
   const handleExportAllPdf = async () => {
     try {
       const { exportAllRoomsToPdf } = await import('./utils/pdfExport');
-      const title = proposalName.trim() || activeProposalName || undefined;
-      exportAllRoomsToPdf(rooms, title);
+      exportAllRoomsToPdf(rooms, {
+        proposalTitle: proposalName.trim() || activeProposalName || undefined,
+        sessionInfo,
+        groups,
+      });
       showToast('Rapport PDF complet téléchargé.', 'success');
     } catch (err) {
       console.error('Failed to export full PDF:', err);
@@ -923,22 +1364,42 @@ export default function App() {
               if (seat.isHidden && !isEditMode) return null;
               const seatNumber = (!seat.isHidden && seat.isActive) ? seatNumbers.get(seat.id) : undefined;
               const rowIndex = rowIndexMap.get(seat.row) ?? 0;
+              const seatGroup = seat.groupId ? groupColorMap.get(seat.groupId) : undefined;
+              const student = (!seat.isHidden && seat.isActive) ? assignments[seat.id] : undefined;
+              const studentLabel = student
+                ? `${student.lastName.toUpperCase()} ${student.firstName}`.trim()
+                : undefined;
+
               return (
                 <div
                   key={seat.id}
-                  className={`relative ${seat.isHidden ? 'opacity-30 grayscale scale-90' : ''}`}
+                  className={`relative select-none ${seat.isHidden ? 'opacity-30 grayscale scale-90' : ''}`}
                   style={{
                     gridColumn: seat.col + 2,
                     gridRow: rowIndex + (isBatchMode ? 2 : 1)
                   }}
                   data-seat-number={seatNumber ?? undefined}
+                  data-student-name={studentLabel ?? undefined}
                 >
                   {seatNumber && (
                     <span className="absolute -top-1 -left-1 text-[8px] font-mono font-black text-white bg-indigo-600 rounded-full w-4 h-4 flex items-center justify-center shadow shadow-indigo-500/40 z-10 pointer-events-none">
                       {seatNumber}
                     </span>
                   )}
-                  <SeatBox seat={seat} roomId={room.id} onToggle={toggleSeat} />
+                  {seat.isActive && !seat.isHidden && seat.isPmr && (
+                    <span className="absolute -top-1 -right-1 text-[7px] font-mono font-black text-white bg-sky-500 rounded-full w-3.5 h-3.5 flex items-center justify-center shadow z-10 pointer-events-none">
+                      P
+                    </span>
+                  )}
+                  <SeatBox
+                    seat={seat}
+                    roomId={room.id}
+                    groupColor={seatGroup?.color}
+                    groupName={seatGroup?.name}
+                    studentLabel={studentLabel}
+                    onMouseDown={handleSeatMouseDown}
+                    onMouseEnter={handleSeatMouseEnter}
+                  />
                 </div>
               );
             })}
@@ -948,7 +1409,12 @@ export default function App() {
     };
 
     return (
-      <div className="flex gap-10">
+      <div className="flex flex-col items-center gap-6 select-none">
+        {room.showStage !== false && (
+          <div className="px-10 py-1.5 rounded-full bg-slate-800/90 dark:bg-slate-800 border border-slate-600/50 text-[10px] font-black uppercase tracking-[0.3em] text-slate-200 shadow-sm">
+            Estrade / Tableau · Bureau Surveillants
+          </div>
+        )}
         <div className="flex gap-8 flex-wrap justify-center items-start">
           {blockIds.map((bid, index) => {
             const blockSeats = blocksMap.get(bid)!;
@@ -1035,17 +1501,36 @@ export default function App() {
           </div>
 
           <div className="flex gap-2 inline-flex bg-[var(--nav-btn-bg)] p-1 rounded-2xl border border-[var(--nav-border)] shadow-sm">
-            <div className="px-4 sm:px-6 py-1.5 sm:py-2 text-center rounded-xl bg-[var(--nav-card-bg)] shadow-sm border border-[var(--nav-border)]/30">
+            <div className="px-3 sm:px-5 py-1.5 sm:py-2 text-center rounded-xl bg-[var(--nav-card-bg)] shadow-sm border border-[var(--nav-border)]/30">
               <p className="text-[8px] sm:text-[9px] uppercase tracking-[0.2em] text-[var(--nav-text-secondary)] font-bold mb-1">Total</p>
-              <p className="text-xl sm:text-2xl font-mono font-black text-indigo-600 dark:text-indigo-400 leading-none">{stats.totalPossible}</p>
+              <p className="text-lg sm:text-2xl font-mono font-black text-indigo-600 dark:text-indigo-400 leading-none">{stats.totalPossible}</p>
             </div>
-            <div className="px-4 sm:px-6 py-1.5 sm:py-2 text-center rounded-xl bg-[var(--nav-card-bg)] shadow-sm border border-[var(--nav-border)]/30">
-              <p className="text-[8px] sm:text-[9px] uppercase tracking-[0.2em] text-[var(--nav-text-secondary)] font-bold mb-1">Actives</p>
-              <p className="text-xl sm:text-2xl font-mono font-black text-emerald-600 dark:text-emerald-400 leading-none">{stats.totalCapacity}</p>
-            </div>
+            <button
+              onClick={() => setShowExamTools('session')}
+              className="px-3 sm:px-5 py-1.5 sm:py-2 text-center rounded-xl bg-[var(--nav-card-bg)] shadow-sm border border-[var(--nav-border)]/30 hover:border-indigo-500/50 transition-colors"
+              title="Configurer l'objectif d'étudiants et la session"
+            >
+              <p className="text-[8px] sm:text-[9px] uppercase tracking-[0.2em] text-[var(--nav-text-secondary)] font-bold mb-1">
+                Actives
+                {sessionInfo.targetStudents > 0 && (
+                  <span className={`ml-1 font-mono ${stats.totalCapacity >= sessionInfo.targetStudents ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    ({stats.totalCapacity >= sessionInfo.targetStudents ? '+' : ''}{stats.totalCapacity - sessionInfo.targetStudents})
+                  </span>
+                )}
+              </p>
+              <p className="text-lg sm:text-2xl font-mono font-black text-emerald-600 dark:text-emerald-400 leading-none">{stats.totalCapacity}</p>
+            </button>
+            <button
+              onClick={() => setShowExamTools('session')}
+              className="hidden sm:block px-3 sm:px-4 py-1.5 sm:py-2 text-center rounded-xl bg-[var(--nav-card-bg)] shadow-sm border border-[var(--nav-border)]/30 hover:border-amber-500/50 transition-colors"
+              title={`Surveillants requis (1 pour ${sessionInfo.supervisorRatio}, min ${sessionInfo.minSupervisors}/salle)`}
+            >
+              <p className="text-[8px] sm:text-[9px] uppercase tracking-[0.2em] text-[var(--nav-text-secondary)] font-bold mb-1">Surv.</p>
+              <p className="text-lg sm:text-2xl font-mono font-black text-amber-500 leading-none">{stats.totalSupervisors}</p>
+            </button>
           </div>
 
-          <div className="hidden lg:flex gap-3 items-center">
+          <div className="hidden lg:flex gap-2.5 items-center">
             <button 
               onClick={() => setIsDarkMode(!isDarkMode)}
               className="p-2 rounded-xl bg-[var(--nav-btn-bg)] border border-[var(--nav-border)] text-[var(--nav-text-secondary)] hover:text-white transition-all"
@@ -1062,16 +1547,29 @@ export default function App() {
               <ChevronUp className="w-5 h-5" />
             </button>
 
+            <button
+              onClick={() => setShowExamTools('session')}
+              className="flex items-center gap-2 px-3.5 py-2 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400 hover:bg-amber-500 hover:text-white text-xs font-black uppercase tracking-widest transition-all"
+              title="Session, Groupes Anti-triche, Étudiants & Émargement"
+            >
+              <SlidersHorizontal className="w-4 h-4" /> Examen
+              {students.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[9px] bg-white/20 text-white font-mono">
+                  {students.length}
+                </span>
+              )}
+            </button>
+
             <button 
               onClick={() => setIsEditMode(!isEditMode)}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl border text-xs font-black uppercase tracking-widest transition-all ${isEditMode ? 'bg-indigo-600 border-indigo-500 text-white shadow-lg shadow-indigo-500/20' : 'bg-[var(--nav-btn-bg)] border-[var(--nav-border)] text-[var(--nav-text-secondary)] hover:text-white'}`}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-black uppercase tracking-widest transition-all ${isEditMode ? 'bg-indigo-600 border-indigo-500 text-white shadow-lg shadow-indigo-500/20' : 'bg-[var(--nav-btn-bg)] border-[var(--nav-border)] text-[var(--nav-text-secondary)] hover:text-white'}`}
             >
               <Edit3 className="w-4 h-4" /> {isEditMode ? 'Terminer' : 'Éditer'}
             </button>
             
             <button 
               onClick={() => setShowSaved(true)}
-              className="flex items-center gap-2 px-4 py-2 text-xs font-black uppercase tracking-widest text-[var(--nav-text-secondary)] hover:text-white transition-colors"
+              className="flex items-center gap-2 px-3 py-2 text-xs font-black uppercase tracking-widest text-[var(--nav-text-secondary)] hover:text-white transition-colors"
             >
               <FolderOpen className="w-4 h-4" /> Historique
             </button>
@@ -1150,6 +1648,13 @@ export default function App() {
               className="absolute top-20 right-4 w-72 bg-[var(--bg-header)] border border-[var(--nav-border)] rounded-2xl shadow-2xl p-4 flex flex-col gap-3 z-50"
             >
               <p className="text-[10px] font-black text-[var(--nav-text-secondary)] uppercase tracking-[0.2em] px-2 mb-1">Actions & Paramètres</p>
+
+              <button
+                onClick={() => { setShowExamTools('session'); setShowMobileActions(false); }}
+                className="flex items-center gap-3 px-4 py-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs font-black uppercase tracking-widest text-amber-400 hover:bg-amber-500 hover:text-white transition-all"
+              >
+                <SlidersHorizontal className="w-4 h-4" /> Examen & Logistique
+              </button>
               
               <button 
                 onClick={() => { setIsEditMode(!isEditMode); setShowMobileActions(false); }}
@@ -1366,25 +1871,83 @@ export default function App() {
                       {" "}/ {activeRoom.seats.filter(s => !s.isHidden).length} unités
                     </span>
                   </span>
+                  {isEditMode && (
+                    <button
+                      onClick={() => renameRoom(activeRoom.id)}
+                      className="p-2 text-indigo-500 hover:bg-indigo-500/10 rounded-xl transition-colors"
+                      title="Renommer cette salle"
+                    >
+                      <Pencil className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </button>
+                  )}
                   {isEditMode && rooms.length > 1 && (
-                    <button onClick={() => removeRoom(activeRoom.id)} className="p-2 text-red-500 hover:bg-red-500/10 rounded-xl transition-colors">
+                    <button
+                      onClick={() => removeRoom(activeRoom.id)}
+                      className="p-2 text-red-500 hover:bg-red-500/10 rounded-xl transition-colors"
+                      title="Supprimer cette salle"
+                    >
                       <Trash2 className="w-4 h-4 sm:w-5 sm:h-5" />
                     </button>
                   )}
                 </h2>
               </div>
 
-              <div className="flex flex-wrap gap-2 mb-1">
+              <div className="flex flex-wrap items-center gap-2 mb-1">
+                {/* Undo / Redo */}
+                <div className="flex items-center rounded-xl border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] overflow-hidden">
+                  <button
+                    onClick={handleUndo}
+                    disabled={history.past.length === 0}
+                    className="p-2 sm:p-2.5 text-[var(--btn-secondary-text)] hover:text-indigo-500 disabled:opacity-30 transition-colors"
+                    title="Annuler (Ctrl+Z)"
+                  >
+                    <Undo2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  </button>
+                  <div className="w-px h-5 bg-[var(--border-color)] opacity-50" />
+                  <button
+                    onClick={handleRedo}
+                    disabled={history.future.length === 0}
+                    className="p-2 sm:p-2.5 text-[var(--btn-secondary-text)] hover:text-indigo-500 disabled:opacity-30 transition-colors"
+                    title="Rétablir (Ctrl+Y)"
+                  >
+                    <Redo2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  </button>
+                </div>
+
+                {/* Active Paint Tool Indicator (Group or PMR) */}
+                {paintTool.kind !== 'toggle' && (
+                  <button
+                    onClick={() => setPaintTool({ kind: 'toggle' })}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-wider text-white shadow transition-all"
+                    style={{
+                      backgroundColor:
+                        paintTool.kind === 'pmr'
+                          ? '#0284c7'
+                          : groupColorMap.get(paintTool.groupId)?.color || '#4f46e5',
+                      borderColor: 'rgba(255,255,255,0.25)',
+                    }}
+                    title="Cliquer pour revenir au mode normal"
+                  >
+                    {paintTool.kind === 'pmr' ? (
+                      <>
+                        <Accessibility className="w-3.5 h-3.5" /> Pinceau PMR ×
+                      </>
+                    ) : (
+                      <>Pinceau: {groupColorMap.get(paintTool.groupId)?.name || 'Groupe'} ×</>
+                    )}
+                  </button>
+                )}
+
                 <button 
                   onClick={() => setMagnifierEnabled(!magnifierEnabled)}
-                  className={`flex items-center gap-2 px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-widest transition-all ${magnifierEnabled ? 'bg-indigo-600 border-indigo-500 text-white shadow-lg shadow-indigo-500/20' : 'bg-[var(--btn-secondary-bg)] border-[var(--border-color)] text-[var(--btn-secondary-text)] hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-slate-700 dark:hover:text-white'}`}
+                  className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-widest transition-all ${magnifierEnabled ? 'bg-indigo-600 border-indigo-500 text-white shadow-lg shadow-indigo-500/20' : 'bg-[var(--btn-secondary-bg)] border-[var(--border-color)] text-[var(--btn-secondary-text)] hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-slate-700 dark:hover:text-white'}`}
                 >
                   <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> {magnifierEnabled ? 'Loupe: On' : 'Loupe: Off'}
                 </button>
 
                 <button 
                   onClick={() => setIsBatchMode(!isBatchMode)}
-                  className={`flex items-center gap-2 px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-widest transition-all ${isBatchMode ? 'bg-emerald-600 border-emerald-500 text-white shadow-lg shadow-emerald-500/20' : 'bg-[var(--btn-secondary-bg)] border-[var(--border-color)] text-[var(--btn-secondary-text)] hover:bg-emerald-50 hover:text-emerald-600 dark:hover:bg-slate-700 dark:hover:text-white'}`}
+                  className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-widest transition-all ${isBatchMode ? 'bg-emerald-600 border-emerald-500 text-white shadow-lg shadow-emerald-500/20' : 'bg-[var(--btn-secondary-bg)] border-[var(--border-color)] text-[var(--btn-secondary-text)] hover:bg-emerald-50 hover:text-emerald-600 dark:hover:bg-slate-700 dark:hover:text-white'}`}
                 >
                   <CheckSquare className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> {isBatchMode ? 'Batch: On' : 'Batch: Off'}
                 </button>
@@ -1392,24 +1955,89 @@ export default function App() {
                 {isBatchMode && (
                   <button 
                     onClick={() => setIsAlternating(!isAlternating)}
-                    className={`flex items-center gap-2 px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-widest transition-all ${isAlternating ? 'bg-amber-500 border-amber-400 text-white shadow-lg shadow-amber-500/20' : 'bg-[var(--btn-secondary-bg)] border-[var(--border-color)] text-[var(--btn-secondary-text)] hover:bg-amber-50 hover:text-amber-600 dark:hover:bg-slate-700 dark:hover:text-white'}`}
+                    className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-widest transition-all ${isAlternating ? 'bg-amber-500 border-amber-400 text-white shadow-lg shadow-amber-500/20' : 'bg-[var(--btn-secondary-bg)] border-[var(--border-color)] text-[var(--btn-secondary-text)] hover:bg-amber-50 hover:text-amber-600 dark:hover:bg-slate-700 dark:hover:text-white'}`}
                   >
                     <Shuffle className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> {isAlternating ? 'Saut: On' : 'Saut: Off'}
                   </button>
                 )}
 
-                <div className="hidden sm:block w-px h-10 bg-[var(--border-color)] mx-2 opacity-30" />
+                {/* Presets / Anti-triche Dropdown */}
+                <div className="relative">
+                  <button
+                    onClick={() => setShowPresetsMenu(v => !v)}
+                    className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-2 sm:py-2.5 rounded-xl border text-[9px] sm:text-[10px] font-black uppercase tracking-widest transition-all ${
+                      showPresetsMenu
+                        ? 'bg-indigo-600 border-indigo-500 text-white'
+                        : 'bg-[var(--btn-secondary-bg)] border-[var(--border-color)] text-[var(--btn-secondary-text)] hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-slate-700 dark:hover:text-white'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> Dispositions
+                  </button>
+
+                  {showPresetsMenu && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-30"
+                        onClick={() => setShowPresetsMenu(false)}
+                      />
+                      <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-[var(--card-bg)] border border-[var(--border-color)] shadow-2xl p-2 z-40 flex flex-col gap-1">
+                        <button
+                          onClick={() => handleApplyPreset(activeRoom.id, 'checkerboard')}
+                          className="w-full text-left px-3 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:bg-indigo-500/15 hover:text-indigo-500 transition-colors"
+                        >
+                          Quinconce / Damier (Anti-triche)
+                        </button>
+                        <button
+                          onClick={() => handleApplyPreset(activeRoom.id, 'checkerboard-alt')}
+                          className="w-full text-left px-3 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:bg-indigo-500/15 hover:text-indigo-500 transition-colors"
+                        >
+                          Quinconce inversé
+                        </button>
+                        <button
+                          onClick={() => handleApplyPreset(activeRoom.id, 'alt-cols')}
+                          className="w-full text-left px-3 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:bg-indigo-500/15 hover:text-indigo-500 transition-colors"
+                        >
+                          1 colonne sur 2
+                        </button>
+                        <button
+                          onClick={() => handleApplyPreset(activeRoom.id, 'alt-rows')}
+                          className="w-full text-left px-3 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] hover:bg-indigo-500/15 hover:text-indigo-500 transition-colors"
+                        >
+                          1 rangée sur 2
+                        </button>
+                        <div className="h-px bg-[var(--border-color)] my-1" />
+                        <button
+                          onClick={() => handleFillExactCount(activeRoom.id)}
+                          className="w-full text-left px-3 py-2 rounded-xl text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 transition-colors"
+                        >
+                          Remplir exactement N places…
+                        </button>
+                        <button
+                          onClick={() => {
+                            setShowPresetsMenu(false);
+                            setShowExamTools('groups');
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-xl text-xs font-bold text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 transition-colors"
+                        >
+                          Brasser Promotions / PMR…
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className="hidden sm:block w-px h-8 bg-[var(--border-color)] mx-1 opacity-30" />
                 <button 
                   onClick={() => setAllSeats(activeRoom.id, true)}
-                  className="px-3 sm:px-5 py-2 sm:py-2.5 bg-[var(--btn-secondary-bg)] border border-[var(--border-color)] rounded-xl text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.2em] text-[var(--btn-secondary-text)] hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-slate-700 dark:hover:text-white hover:border-indigo-200 transition-all shadow-sm active:scale-95"
+                  className="px-3 sm:px-4 py-2 sm:py-2.5 bg-[var(--btn-secondary-bg)] border border-[var(--border-color)] rounded-xl text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.15em] text-[var(--btn-secondary-text)] hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-slate-700 dark:hover:text-white hover:border-indigo-200 transition-all shadow-sm active:scale-95"
                 >
-                  Activer Tout
+                  Tout Activer
                 </button>
                 <button 
                   onClick={() => setAllSeats(activeRoom.id, false)}
-                  className="px-3 sm:px-5 py-2 sm:py-2.5 bg-[var(--btn-secondary-bg)] border border-[var(--border-color)] rounded-xl text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.2em] text-[var(--btn-secondary-text)] hover:bg-red-50 hover:text-red-500 dark:hover:bg-slate-700 dark:hover:text-white hover:border-red-200 transition-all shadow-sm active:scale-95"
+                  className="px-3 sm:px-4 py-2 sm:py-2.5 bg-[var(--btn-secondary-bg)] border border-[var(--border-color)] rounded-xl text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.15em] text-[var(--btn-secondary-text)] hover:bg-red-50 hover:text-red-500 dark:hover:bg-slate-700 dark:hover:text-white hover:border-red-200 transition-all shadow-sm active:scale-95"
                 >
-                  Désactiver Tout
+                  Tout Vider
                 </button>
                 <button
                   onClick={handleExportRoomPdf}
@@ -1479,23 +2107,43 @@ export default function App() {
                   </div>
                 ) : (
                   proposals.map(p => (
-                    <div key={p.id} className="group p-4 bg-[var(--card-bg)] rounded-2xl border border-[var(--border-color)] flex items-center justify-between hover:border-indigo-500/30 transition-all shadow-sm">
-                      <div>
-                        <h4 className="font-bold text-[var(--text-primary)]">{p.name}</h4>
+                    <div key={p.id} className="group p-4 bg-[var(--card-bg)] rounded-2xl border border-[var(--border-color)] flex items-center justify-between gap-3 hover:border-indigo-500/30 transition-all shadow-sm">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <h4 className="font-bold text-[var(--text-primary)] truncate">{p.name}</h4>
+                          <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-400 shrink-0">
+                            {countProposalSeats(p, rooms)} pl.
+                          </span>
+                        </div>
                         <p className="text-[10px] font-mono text-[var(--text-secondary)]">{p.timestamp}</p>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          onClick={() => renameProposal(p.id)}
+                          className="p-2 text-slate-500 hover:text-indigo-400 hover:bg-indigo-400/10 rounded-lg transition-all"
+                          title="Renommer"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => updateExistingProposal(p.id)}
+                          className="p-2 text-slate-500 hover:text-emerald-400 hover:bg-emerald-400/10 rounded-lg transition-all"
+                          title="Mettre à jour avec le planning actuel"
+                        >
+                          <Save className="w-4 h-4" />
+                        </button>
                         <button 
                           onClick={() => loadProposal(p)}
-                          className="flex items-center gap-2 px-4 py-2 bg-indigo-600/20 text-indigo-300 rounded-lg text-xs font-black uppercase tracking-widest hover:bg-indigo-600/40 transition-colors border border-indigo-500/20"
+                          className="flex items-center gap-2 px-3.5 py-2 bg-indigo-600/20 text-indigo-400 dark:text-indigo-300 rounded-lg text-xs font-black uppercase tracking-widest hover:bg-indigo-600 hover:text-white transition-colors border border-indigo-500/20"
                         >
                           Appliquer
                         </button>
                         <button 
                           onClick={() => deleteProposal(p.id)}
-                          className="p-2 text-slate-600 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition-all"
+                          className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition-all"
+                          title="Supprimer"
                         >
-                          <Trash2 className="w-5 h-5" />
+                          <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
                     </div>
@@ -1504,6 +2152,49 @@ export default function App() {
               </div>
             </motion.div>
           </div>
+        )}
+      </AnimatePresence>
+
+      {/* Exam Simulation, Groups & Students Modal */}
+      <AnimatePresence>
+        {showExamTools && (
+          <ExamToolsModal
+            initialTab={showExamTools}
+            onClose={() => setShowExamTools(false)}
+            rooms={rooms}
+            activeRoom={activeRoom}
+            totalActiveSeats={stats.totalCapacity}
+            sessionInfo={sessionInfo}
+            onUpdateSessionInfo={setSessionInfo}
+            onToggleRoomStage={toggleRoomStage}
+            onResetDefaultRooms={resetDefaultRooms}
+            groups={groups}
+            onUpdateGroups={setGroups}
+            paintTool={paintTool}
+            onSelectPaintTool={tool => {
+              setPaintTool(tool);
+              if (tool.kind !== 'toggle') {
+                setShowExamTools(false);
+                showToast(
+                  tool.kind === 'pmr'
+                    ? 'Pinceau PMR activé : cliquez ou glissez sur les places.'
+                    : `Pinceau "${groups.find(g => g.id === tool.groupId)?.name || 'Groupe'}" activé.`,
+                  'info'
+                );
+              }
+            }}
+            onApplyGroupMix={handleApplyGroupMix}
+            onClearSeatGroups={handleClearSeatGroups}
+            students={students}
+            assignments={assignments}
+            assignmentStrategy={assignmentStrategy}
+            onChangeStrategy={setAssignmentStrategy}
+            onImportStudentsText={handleImportStudentsText}
+            onReassignStudents={handleReassignStudents}
+            onClearStudents={handleClearStudents}
+            onExportAttendancePdf={handleExportAttendancePdf}
+            onExportAssignmentsCsv={handleExportAssignmentsCsv}
+          />
         )}
       </AnimatePresence>
 
@@ -1518,22 +2209,71 @@ export default function App() {
 interface SeatBoxProps {
   seat: Seat;
   roomId: string;
-  onToggle: (roomId: string, seatId: string) => void;
+  groupColor?: string;
+  groupName?: string;
+  studentLabel?: string;
+  onMouseDown: (roomId: string, seat: Seat) => void;
+  onMouseEnter: (roomId: string, seatId: string) => void;
 }
 
-const SeatBox = React.memo(({ seat, roomId, onToggle }: SeatBoxProps) => {
+const SeatBox = React.memo(({
+  seat,
+  roomId,
+  groupColor,
+  groupName,
+  studentLabel,
+  onMouseDown,
+  onMouseEnter,
+}: SeatBoxProps) => {
+  const customActive = seat.isActive && Boolean(groupColor);
+  const tooltipParts = [`R${seat.row + 1}-C${seat.col + 1}`];
+  if (groupName) tooltipParts.push(groupName);
+  if (seat.isPmr) tooltipParts.push('PMR');
+  if (studentLabel) tooltipParts.push(studentLabel);
+
   return (
     <button
       type="button"
-      onClick={() => onToggle(roomId, seat.id)}
+      onMouseDown={e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        onMouseDown(roomId, seat);
+      }}
+      onClick={e => {
+        if (e.detail === 0) {
+          onMouseDown(roomId, seat);
+        }
+      }}
+      onMouseEnter={() => onMouseEnter(roomId, seat.id)}
       className={`
-        realistic-seat-container active:scale-90
+        realistic-seat-container active:scale-90 select-none
         ${seat.isActive ? 'seat-active' : 'seat-inactive'}
       `}
-      title={seat.id}
+      title={tooltipParts.join(' · ')}
     >
-      <div className="realistic-desk" />
-      <div className="realistic-chair" />
+      <div
+        className="realistic-desk"
+        style={
+          customActive
+            ? {
+                backgroundColor: groupColor,
+                borderColor: groupColor,
+                boxShadow: `0 2px 6px ${groupColor}55`,
+              }
+            : undefined
+        }
+      />
+      <div
+        className="realistic-chair"
+        style={
+          customActive
+            ? {
+                borderColor: groupColor,
+                backgroundColor: `${groupColor}33`,
+              }
+            : undefined
+        }
+      />
     </button>
   );
 });
@@ -1558,6 +2298,7 @@ const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
 
   const [isOverSeats, setIsOverSeats] = useState(false);
   const [seatLabel, setSeatLabel] = useState<string | null>(null);
+  const [studentName, setStudentName] = useState<string | null>(null);
   const lensRef = useRef<HTMLDivElement | null>(null);
   const activeContainerRef = useRef<HTMLElement | null>(null);
   const lastCoordsRef = useRef({ x: -9999, y: -9999 });
@@ -1576,6 +2317,7 @@ const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
     activeContainerRef.current = null;
     setIsOverSeats(false);
     setSeatLabel(null);
+    setStudentName(null);
   }, [resetKey, resetContainer]);
 
   useEffect(() => {
@@ -1585,6 +2327,7 @@ const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
       document.body.style.cursor = '';
       setIsOverSeats(false);
       setSeatLabel(null);
+      setStudentName(null);
       return;
     }
 
@@ -1616,6 +2359,7 @@ const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
       if (!container) {
         setIsOverSeats(prev => (prev ? false : prev));
         setSeatLabel(prev => (prev !== null ? null : prev));
+        setStudentName(prev => (prev !== null ? null : prev));
         return;
       }
 
@@ -1634,7 +2378,9 @@ const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
 
       const seatWrapper = el?.closest('[data-seat-number]');
       const nextLabel = seatWrapper?.getAttribute('data-seat-number') ?? null;
+      const nextStudent = seatWrapper?.getAttribute('data-student-name') ?? null;
       setSeatLabel(prev => (prev !== nextLabel ? nextLabel : prev));
+      setStudentName(prev => (prev !== nextStudent ? nextStudent : prev));
     };
 
     const handleMouseMove = (e: MouseEvent) => {
@@ -1650,6 +2396,7 @@ const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
       document.body.style.cursor = '';
       setIsOverSeats(false);
       setSeatLabel(null);
+      setStudentName(null);
     };
 
     window.addEventListener('mousemove', handleMouseMove, { passive: true });
@@ -1695,18 +2442,18 @@ const Magnifier = ({ enabled, resetKey }: MagnifierProps) => {
         </div>
         {/* Center dot */}
         <div className="absolute w-2 h-2 rounded-full bg-indigo-500/40" />
-        {/* Seat label */}
+        {/* Seat & Student label */}
         {seatLabel ? (
           <div
-            className="absolute bottom-5 px-3 py-1 rounded-full text-xs font-black font-mono text-indigo-600 dark:text-indigo-300"
+            className="absolute bottom-4 max-w-[155px] px-2.5 py-1 rounded-full text-[11px] font-black font-mono text-indigo-600 dark:text-indigo-300 truncate text-center"
             style={{
-              background: 'rgba(255,255,255,0.9)',
+              background: 'rgba(255,255,255,0.92)',
               backdropFilter: 'blur(4px)',
               border: '1px solid rgba(99,102,241,0.3)',
-              boxShadow: '0 2px 8px rgba(0,0,0,0.1)',
+              boxShadow: '0 2px 8px rgba(0,0,0,0.12)',
             }}
           >
-            #{seatLabel}
+            #{seatLabel}{studentName ? ` · ${studentName}` : ''}
           </div>
         ) : (
           <span className="absolute bottom-5 text-[10px] font-mono text-indigo-400/60">{ZOOM}x</span>
