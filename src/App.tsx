@@ -34,7 +34,10 @@ import {
   Accessibility,
   Save,
   Pencil,
-  Database
+  Database,
+  Cloud,
+  CloudUpload,
+  CloudDownload
 } from 'lucide-react';
 import { INITIAL_ROOMS } from './constants';
 import {
@@ -66,7 +69,16 @@ import {
 } from './utils/examLogic';
 import { ExamToolsModal, ExamToolsTab, PaintTool } from './components/ExamToolsModal';
 import { SqliteModal } from './components/SqliteModal';
+import { GitHubSyncModal, LastSyncMeta } from './components/GitHubSyncModal';
 import { sqliteStore, SqliteSnapshot } from './utils/sqliteDb';
+import {
+  GitHubSyncConfig,
+  SharedWorkPayload,
+  loadGitHubSyncConfig,
+  loadSharedWorkFromGitHub,
+  publishSharedWorkToGitHub,
+  saveGitHubSyncConfig,
+} from './utils/githubSync';
 
 const DISMISSED_DEFAULTS_KEY = 'exam_dismissed_defaults';
 const DEFAULT_PROPOSAL_IDS = new Set((DEFAULT_PROPOSALS as SavedProposal[]).map(p => p.id));
@@ -295,7 +307,15 @@ export default function App() {
   const [showMobileActions, setShowMobileActions] = useState(false);
   const [showExamTools, setShowExamTools] = useState<false | ExamToolsTab>(false);
   const [showSqliteModal, setShowSqliteModal] = useState(false);
+  const [showSyncModal, setShowSyncModal] = useState(false);
   const [showPresetsMenu, setShowPresetsMenu] = useState(false);
+
+  // GitHub Cloud Sync state
+  const [syncConfig, setSyncConfig] = useState<GitHubSyncConfig>(() => loadGitHubSyncConfig());
+  const [isSyncPublishing, setIsSyncPublishing] = useState(false);
+  const [isSyncLoading, setIsSyncLoading] = useState(false);
+  const [lastSyncMeta, setLastSyncMeta] = useState<LastSyncMeta | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   // SQLite persistence state
   const [dbStats, setDbStats] = useState<SqliteDbStats | null>(null);
@@ -440,6 +460,7 @@ export default function App() {
         setShowSaved(false);
         setShowExamTools(false);
         setShowSqliteModal(false);
+        setShowSyncModal(false);
         setShowPresetsMenu(false);
         setShowMobileActions(false);
         return;
@@ -776,6 +797,110 @@ export default function App() {
       setDbStats(res.stats);
       setChangeLogs(res.logs);
       showToast('Journal des modifications vidé.', 'info');
+    }
+  };
+
+  const handleUpdateSyncConfig = (next: GitHubSyncConfig) => {
+    setSyncConfig(next);
+    saveGitHubSyncConfig(next);
+    if (syncError) setSyncError(null);
+  };
+
+  const handlePublishToGitHub = async (note?: string) => {
+    if (!syncConfig.token.trim()) {
+      setShowSyncModal(true);
+      showToast('Ajoute ton token GitHub une seule fois pour publier.', 'info');
+      return;
+    }
+
+    setIsSyncPublishing(true);
+    setSyncError(null);
+    try {
+      const savedAt = new Date().toLocaleString('fr-FR');
+      const savedBy = syncConfig.authorName.trim() || 'Équipe Examen';
+      const payload: SharedWorkPayload = {
+        version: 1,
+        savedAt,
+        savedBy,
+        note,
+        activeRoomId,
+        rooms,
+        proposals,
+        groups,
+        sessionInfo,
+        ...(syncConfig.includeStudents ? { students } : {}),
+      };
+
+      await publishSharedWorkToGitHub(syncConfig, payload);
+      setLastSyncMeta({
+        savedAt,
+        savedBy,
+        note,
+        activeSeats: stats.totalCapacity,
+        roomsCount: rooms.length,
+      });
+      queueDbLog('Sync GitHub', `Publication par ${savedBy}${note ? ` (${note})` : ''}`);
+      showToast('Travail publié sur GitHub ! Les autres navigateurs peuvent maintenant le charger.', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erreur lors de la publication sur GitHub.';
+      setSyncError(msg);
+      showToast(msg, 'error');
+      setShowSyncModal(true);
+    } finally {
+      setIsSyncPublishing(false);
+    }
+  };
+
+  const handleLoadFromGitHub = async () => {
+    setIsSyncLoading(true);
+    setSyncError(null);
+    try {
+      const { payload } = await loadSharedWorkFromGitHub(syncConfig);
+      const normalizedRooms = payload.rooms.map(r => ({
+        ...r,
+        seats: (r.seats || []).map(s => ({ ...s, blockId: s.blockId || 'default' })),
+      }));
+
+      queueDbLog('Sync GitHub', `Chargement du travail de ${payload.savedBy} (${payload.savedAt})`);
+      commitRooms(() => normalizedRooms);
+      if (Array.isArray(payload.proposals)) {
+        saveProposals(payload.proposals);
+      }
+      if (Array.isArray(payload.groups) && payload.groups.length > 0) {
+        setGroups(payload.groups);
+      }
+      if (payload.sessionInfo) {
+        setSessionInfo(prev => ({ ...prev, ...payload.sessionInfo }));
+      }
+      if (Array.isArray(payload.students)) {
+        setStudents(payload.students);
+      }
+      if (payload.activeRoomId && normalizedRooms.some(r => r.id === payload.activeRoomId)) {
+        setActiveRoomId(payload.activeRoomId);
+      } else if (normalizedRooms[0]) {
+        setActiveRoomId(normalizedRooms[0].id);
+      }
+
+      const activeSeats = normalizedRooms.reduce(
+        (acc, r) => acc + r.seats.filter(s => s.isActive && !s.isHidden).length,
+        0
+      );
+      setLastSyncMeta({
+        savedAt: payload.savedAt,
+        savedBy: payload.savedBy,
+        note: payload.note,
+        activeSeats,
+        roomsCount: normalizedRooms.length,
+      });
+      setShowSyncModal(false);
+      showToast(`Travail chargé (${payload.savedBy} · ${payload.savedAt}).`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erreur lors du chargement depuis GitHub.';
+      setSyncError(msg);
+      showToast(msg, 'error');
+      setShowSyncModal(true);
+    } finally {
+      setIsSyncLoading(false);
     }
   };
 
@@ -1853,6 +1978,37 @@ export default function App() {
               <ChevronUp className="w-5 h-5" />
             </button>
 
+            {/* GitHub Cloud Sync: 1-click Publish & Load */}
+            <div className="flex items-center rounded-xl border border-sky-500/30 bg-sky-500/10 overflow-hidden">
+              <button
+                onClick={() => handlePublishToGitHub()}
+                disabled={isSyncPublishing || isSyncLoading}
+                className="flex items-center gap-1.5 px-2.5 py-2 text-xs font-black uppercase tracking-wider text-sky-300 hover:bg-sky-600 hover:text-white disabled:opacity-40 transition-all"
+                title="Publier mon travail sur GitHub pour qu'un autre navigateur puisse le charger"
+              >
+                <CloudUpload className={`w-3.5 h-3.5 ${isSyncPublishing ? 'animate-bounce' : ''}`} />
+                {isSyncPublishing ? '...' : 'Publier'}
+              </button>
+              <div className="w-px h-5 bg-sky-500/30" />
+              <button
+                onClick={handleLoadFromGitHub}
+                disabled={isSyncPublishing || isSyncLoading}
+                className="flex items-center gap-1.5 px-2.5 py-2 text-xs font-black uppercase tracking-wider text-sky-300 hover:bg-sky-600 hover:text-white disabled:opacity-40 transition-all"
+                title="Charger le dernier travail partagé sur GitHub (aucun token requis)"
+              >
+                <CloudDownload className={`w-3.5 h-3.5 ${isSyncLoading ? 'animate-bounce' : ''}`} />
+                {isSyncLoading ? '...' : 'Charger'}
+              </button>
+              <div className="w-px h-5 bg-sky-500/30" />
+              <button
+                onClick={() => setShowSyncModal(true)}
+                className="px-2 py-2 text-sky-400 hover:bg-sky-600 hover:text-white transition-all"
+                title="Paramètres de synchronisation GitHub (token, dépôt, note)"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
             <button
               onClick={() => setShowSqliteModal(true)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-600 hover:text-white text-xs font-black uppercase tracking-widest transition-all"
@@ -1979,6 +2135,30 @@ export default function App() {
               className="absolute top-20 right-4 w-72 bg-[var(--bg-header)] border border-[var(--nav-border)] rounded-2xl shadow-2xl p-4 flex flex-col gap-3 z-50"
             >
               <p className="text-[10px] font-black text-[var(--nav-text-secondary)] uppercase tracking-[0.2em] px-2 mb-1">Actions & Paramètres</p>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  onClick={() => { setShowMobileActions(false); handlePublishToGitHub(); }}
+                  disabled={isSyncPublishing || isSyncLoading}
+                  className="flex items-center justify-center gap-1.5 py-3 bg-sky-500/10 border border-sky-500/30 rounded-xl text-[10px] font-black uppercase text-sky-400 hover:bg-sky-600 hover:text-white transition-all disabled:opacity-40"
+                >
+                  <CloudUpload className="w-4 h-4" /> Publier
+                </button>
+                <button
+                  onClick={() => { setShowMobileActions(false); handleLoadFromGitHub(); }}
+                  disabled={isSyncPublishing || isSyncLoading}
+                  className="flex items-center justify-center gap-1.5 py-3 bg-sky-500/10 border border-sky-500/30 rounded-xl text-[10px] font-black uppercase text-sky-400 hover:bg-sky-600 hover:text-white transition-all disabled:opacity-40"
+                >
+                  <CloudDownload className="w-4 h-4" /> Charger
+                </button>
+              </div>
+
+              <button
+                onClick={() => { setShowSyncModal(true); setShowMobileActions(false); }}
+                className="flex items-center gap-3 px-4 py-2.5 bg-[var(--nav-btn-bg)] border border-[var(--nav-border)] rounded-xl text-[10px] font-black uppercase tracking-widest text-sky-400 hover:text-white transition-all"
+              >
+                <Cloud className="w-4 h-4" /> Paramètres Sync GitHub
+              </button>
 
               <button
                 onClick={() => { setShowExamTools('session'); setShowMobileActions(false); }}
@@ -2547,6 +2727,23 @@ export default function App() {
             onExportSqliteDb={handleExportSqliteDb}
             onImportSqliteDb={handleImportSqliteDb}
             onClearChangeLogs={handleClearChangeLogs}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Standalone GitHub Cloud Sync Modal */}
+      <AnimatePresence>
+        {showSyncModal && (
+          <GitHubSyncModal
+            onClose={() => setShowSyncModal(false)}
+            config={syncConfig}
+            onUpdateConfig={handleUpdateSyncConfig}
+            isPublishing={isSyncPublishing}
+            isLoading={isSyncLoading}
+            lastSyncMeta={lastSyncMeta}
+            syncError={syncError}
+            onPublish={handlePublishToGitHub}
+            onLoad={handleLoadFromGitHub}
           />
         )}
       </AnimatePresence>
