@@ -33,7 +33,8 @@ import {
   Sparkles,
   Accessibility,
   Save,
-  Pencil
+  Pencil,
+  Database
 } from 'lucide-react';
 import { INITIAL_ROOMS } from './constants';
 import {
@@ -43,7 +44,9 @@ import {
   ProposalRoomSeats,
   ExamGroup,
   ExamSessionInfo,
-  Student
+  Student,
+  ChangeLogEntry,
+  SqliteDbStats
 } from './types';
 import DEFAULT_PROPOSALS from './proposals.json';
 import {
@@ -61,7 +64,8 @@ import {
   getSeatBlockId,
   parseStudentsCsv
 } from './utils/examLogic';
-import { ExamToolsModal, PaintTool } from './components/ExamToolsModal';
+import { ExamToolsModal, ExamToolsTab, PaintTool } from './components/ExamToolsModal';
+import { sqliteStore, SqliteSnapshot } from './utils/sqliteDb';
 
 const DISMISSED_DEFAULTS_KEY = 'exam_dismissed_defaults';
 const DEFAULT_PROPOSAL_IDS = new Set((DEFAULT_PROPOSALS as SavedProposal[]).map(p => p.id));
@@ -258,8 +262,31 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(window.innerWidth > 1024);
   const [isHeaderVisible, setIsHeaderVisible] = useState(true);
   const [showMobileActions, setShowMobileActions] = useState(false);
-  const [showExamTools, setShowExamTools] = useState<false | 'session' | 'groups' | 'students'>(false);
+  const [showExamTools, setShowExamTools] = useState<false | ExamToolsTab>(false);
   const [showPresetsMenu, setShowPresetsMenu] = useState(false);
+
+  // SQLite persistence state
+  const [dbStats, setDbStats] = useState<SqliteDbStats | null>(null);
+  const [dbSaving, setDbSaving] = useState(false);
+  const [changeLogs, setChangeLogs] = useState<ChangeLogEntry[]>([]);
+  const [dismissedDefaults, setDismissedDefaults] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(DISMISSED_DEFAULTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {}
+    return [];
+  });
+  const dbReadyRef = useRef(false);
+  const skipNextDbPersistRef = useRef(false);
+  const dbPersistTimerRef = useRef<number | null>(null);
+  const pendingLogRef = useRef<{ action: string; details: string } | null>(null);
+
+  const queueDbLog = useCallback((action: string, details: string) => {
+    pendingLogRef.current = { action, details };
+  }, []);
 
   // Undo / Redo history for room layouts
   const [history, setHistory] = useState<{ past: RoomLayout[][]; future: RoomLayout[][] }>({
@@ -449,44 +476,262 @@ export default function App() {
     safeSetStorage('exam_theme', isDarkMode ? 'dark' : 'light');
   }, [isDarkMode]);
 
-  // Load proposals from localStorage and merge non-dismissed defaults on mount
+  // Load initial proposals from localStorage + defaults, then boot SQLite (IndexedDB)
   useEffect(() => {
+    let cancelled = false;
+
+    let initialProposals: SavedProposal[] = [];
+    let initialDismissed: string[] = [];
     try {
       const saved = localStorage.getItem('exam_proposals');
-      let currentProposals: SavedProposal[] = [];
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          currentProposals = parsed.filter(isValidProposal);
+          initialProposals = parsed.filter(isValidProposal);
         }
       }
 
-      let dismissedDefaults = new Set<string>();
       const savedDismissed = localStorage.getItem(DISMISSED_DEFAULTS_KEY);
       if (savedDismissed) {
         const parsedDismissed = JSON.parse(savedDismissed);
         if (Array.isArray(parsedDismissed)) {
-          dismissedDefaults = new Set(parsedDismissed.filter((x): x is string => typeof x === 'string'));
+          initialDismissed = parsedDismissed.filter((x): x is string => typeof x === 'string');
         }
       }
 
-      const existingIds = new Set(currentProposals.map(p => p.id));
+      const dismissedSet = new Set(initialDismissed);
+      const existingIds = new Set(initialProposals.map(p => p.id));
       const newFromDefaults = (DEFAULT_PROPOSALS as SavedProposal[]).filter(
-        p => !existingIds.has(p.id) && !dismissedDefaults.has(p.id)
+        p => !existingIds.has(p.id) && !dismissedSet.has(p.id)
       );
 
       if (newFromDefaults.length > 0) {
-        const merged = [...newFromDefaults, ...currentProposals];
-        setProposals(merged);
-        safeSetStorage('exam_proposals', JSON.stringify(merged));
-      } else {
-        setProposals(currentProposals);
+        initialProposals = [...newFromDefaults, ...initialProposals];
+        safeSetStorage('exam_proposals', JSON.stringify(initialProposals));
       }
     } catch (err) {
       console.error('Failed to load proposals:', err);
-      setProposals(DEFAULT_PROPOSALS as SavedProposal[]);
+      initialProposals = DEFAULT_PROPOSALS as SavedProposal[];
     }
+
+    setProposals(initialProposals);
+    setDismissedDefaults(initialDismissed);
+
+    const seedSnapshot: SqliteSnapshot = {
+      rooms: roomsRef.current,
+      proposals: initialProposals,
+      groups,
+      students,
+      sessionInfo,
+      dismissedDefaults: initialDismissed,
+      activeRoomId,
+    };
+
+    sqliteStore
+      .init(seedSnapshot)
+      .then(result => {
+        if (cancelled) return;
+        if (result.fromExistingDb) {
+          skipNextDbPersistRef.current = true;
+          const loaded = result.snapshot;
+          const dismissedSet = new Set(loaded.dismissedDefaults);
+          const existingIds = new Set(loaded.proposals.map(p => p.id));
+          const missingDefaults = (DEFAULT_PROPOSALS as SavedProposal[]).filter(
+            p => !existingIds.has(p.id) && !dismissedSet.has(p.id)
+          );
+          const mergedProposals =
+            missingDefaults.length > 0 ? [...missingDefaults, ...loaded.proposals] : loaded.proposals;
+
+          setRooms(loaded.rooms);
+          setProposals(mergedProposals);
+          setGroups(loaded.groups);
+          setStudents(loaded.students);
+          setSessionInfo(loaded.sessionInfo);
+          setDismissedDefaults(loaded.dismissedDefaults);
+          if (loaded.activeRoomId && loaded.rooms.some(r => r.id === loaded.activeRoomId)) {
+            setActiveRoomId(loaded.activeRoomId);
+          }
+          safeSetStorage('exam_rooms_def', JSON.stringify(loaded.rooms));
+          safeSetStorage('exam_proposals', JSON.stringify(mergedProposals));
+          safeSetStorage('exam_groups', JSON.stringify(loaded.groups));
+          safeSetStorage('exam_students', JSON.stringify(loaded.students));
+          safeSetStorage('exam_session_info', JSON.stringify(loaded.sessionInfo));
+          safeSetStorage(DISMISSED_DEFAULTS_KEY, JSON.stringify(loaded.dismissedDefaults));
+        }
+        setDbStats(result.stats);
+        setChangeLogs(result.logs);
+        dbReadyRef.current = true;
+      })
+      .catch(err => {
+        console.error('Failed to initialize SQLite database:', err);
+      });
+
+    return () => {
+      cancelled = true;
+      if (dbPersistTimerRef.current !== null) {
+        window.clearTimeout(dbPersistTimerRef.current);
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Debounced auto-save to SQLite (IndexedDB) whenever app state changes
+  useEffect(() => {
+    if (!dbReadyRef.current) return;
+    if (skipNextDbPersistRef.current) {
+      skipNextDbPersistRef.current = false;
+      return;
+    }
+
+    if (dbPersistTimerRef.current !== null) {
+      window.clearTimeout(dbPersistTimerRef.current);
+    }
+
+    setDbSaving(true);
+    const snapshot: SqliteSnapshot = {
+      rooms,
+      proposals,
+      groups,
+      students,
+      sessionInfo,
+      dismissedDefaults,
+      activeRoomId,
+    };
+
+    dbPersistTimerRef.current = window.setTimeout(async () => {
+      dbPersistTimerRef.current = null;
+      const log = pendingLogRef.current;
+      pendingLogRef.current = null;
+      try {
+        const res = await sqliteStore.persist(
+          snapshot,
+          log?.action || 'Mise à jour',
+          log?.details ||
+            `${rooms.reduce((acc, r) => acc + r.seats.filter(s => s.isActive && !s.isHidden).length, 0)} places actives sur ${rooms.length} salles`
+        );
+        if (res) {
+          setDbStats(res.stats);
+          setChangeLogs(res.logs);
+        }
+      } catch (err) {
+        console.error('Failed to persist SQLite database:', err);
+      } finally {
+        setDbSaving(false);
+      }
+    }, 450);
+  }, [rooms, proposals, groups, students, sessionInfo, dismissedDefaults, activeRoomId]);
+
+  const handleForceSaveDb = async () => {
+    if (!sqliteStore.isReady()) return;
+    if (dbPersistTimerRef.current !== null) {
+      window.clearTimeout(dbPersistTimerRef.current);
+      dbPersistTimerRef.current = null;
+    }
+    setDbSaving(true);
+    try {
+      const res = await sqliteStore.persist(
+        {
+          rooms,
+          proposals,
+          groups,
+          students,
+          sessionInfo,
+          dismissedDefaults,
+          activeRoomId,
+        },
+        'Sauvegarde manuelle',
+        `${stats.totalCapacity} places actives · ${proposals.length} configurations`
+      );
+      if (res) {
+        setDbStats(res.stats);
+        setChangeLogs(res.logs);
+      }
+      showToast('Base SQLite enregistrée dans IndexedDB.', 'success');
+    } catch (err) {
+      console.error('Force save SQLite failed:', err);
+      showToast('Erreur lors de la sauvegarde SQLite.', 'error');
+    } finally {
+      setDbSaving(false);
+    }
+  };
+
+  const handleExportSqliteDb = async () => {
+    try {
+      if (dbPersistTimerRef.current !== null) {
+        window.clearTimeout(dbPersistTimerRef.current);
+        dbPersistTimerRef.current = null;
+        await sqliteStore.persist(
+          {
+            rooms,
+            proposals,
+            groups,
+            students,
+            sessionInfo,
+            dismissedDefaults,
+            activeRoomId,
+          },
+          'Export SQLite',
+          'Téléchargement du fichier .db'
+        );
+      }
+      const bytes = sqliteStore.exportDbBytes();
+      const blob = new Blob([new Uint8Array(bytes)], { type: 'application/x-sqlite3' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `examensim-${new Date().toISOString().split('T')[0]}.db`;
+      link.click();
+      URL.revokeObjectURL(url);
+      showToast('Fichier SQLite (.db) téléchargé.', 'success');
+    } catch (err) {
+      console.error('Export SQLite failed:', err);
+      showToast("Erreur lors de l'exportation SQLite.", 'error');
+    }
+  };
+
+  const handleImportSqliteDb = async (file: File) => {
+    try {
+      const buffer = await file.arrayBuffer();
+      const res = await sqliteStore.importDbBytes(new Uint8Array(buffer));
+      skipNextDbPersistRef.current = true;
+      const loaded = res.snapshot;
+      setRooms(loaded.rooms);
+      setProposals(loaded.proposals);
+      setGroups(loaded.groups);
+      setStudents(loaded.students);
+      setSessionInfo(loaded.sessionInfo);
+      setDismissedDefaults(loaded.dismissedDefaults);
+      if (loaded.activeRoomId && loaded.rooms.some(r => r.id === loaded.activeRoomId)) {
+        setActiveRoomId(loaded.activeRoomId);
+      } else if (loaded.rooms[0]) {
+        setActiveRoomId(loaded.rooms[0].id);
+      }
+      safeSetStorage('exam_rooms_def', JSON.stringify(loaded.rooms));
+      safeSetStorage('exam_proposals', JSON.stringify(loaded.proposals));
+      safeSetStorage('exam_groups', JSON.stringify(loaded.groups));
+      safeSetStorage('exam_students', JSON.stringify(loaded.students));
+      safeSetStorage('exam_session_info', JSON.stringify(loaded.sessionInfo));
+      safeSetStorage(DISMISSED_DEFAULTS_KEY, JSON.stringify(loaded.dismissedDefaults));
+      setDbStats(res.stats);
+      setChangeLogs(res.logs);
+      showToast(`Base SQLite "${file.name}" importée avec succès.`, 'success');
+    } catch (err) {
+      console.error('Import SQLite failed:', err);
+      showToast(
+        err instanceof Error ? err.message : "Fichier SQLite invalide ou corrompu.",
+        'error'
+      );
+    }
+  };
+
+  const handleClearChangeLogs = async () => {
+    const res = await sqliteStore.clearLogs();
+    if (res) {
+      setDbStats(res.stats);
+      setChangeLogs(res.logs);
+      showToast('Journal des modifications vidé.', 'info');
+    }
+  };
 
   // Save room definitions on change
   useEffect(() => {
@@ -995,6 +1240,7 @@ export default function App() {
     if (!trimmedName) return;
 
     const newProposal = buildProposalPayload(Date.now().toString(), trimmedName);
+    queueDbLog('Proposition', `Sauvegarde "${trimmedName}"`);
     saveProposals([newProposal, ...proposals]);
     setActiveProposalName(trimmedName);
     setProposalName('');
@@ -1006,6 +1252,7 @@ export default function App() {
     if (!existing) return;
     if (!window.confirm(`Mettre à jour "${existing.name}" avec le planning actuel ?`)) return;
     const updated = buildProposalPayload(existing.id, existing.name);
+    queueDbLog('Proposition', `Mise à jour "${existing.name}"`);
     saveProposals(proposals.map(p => (p.id === id ? updated : p)));
     setActiveProposalName(existing.name);
     showToast(`Proposition "${existing.name}" mise à jour.`, 'success');
@@ -1016,12 +1263,14 @@ export default function App() {
     if (!existing) return;
     const nextName = window.prompt('Nouveau nom de la proposition :', existing.name);
     if (!nextName?.trim() || nextName.trim() === existing.name) return;
+    queueDbLog('Proposition', `Renommage "${existing.name}" -> "${nextName.trim()}"`);
     saveProposals(proposals.map(p => (p.id === id ? { ...p, name: nextName.trim() } : p)));
     if (activeProposalName === existing.name) setActiveProposalName(nextName.trim());
     showToast(`Proposition renommée en "${nextName.trim()}".`, 'success');
   };
 
   const loadProposal = (proposal: SavedProposal) => {
+    queueDbLog('Chargement', `Application de "${proposal.name}"`);
     commitRooms(prevRooms => prevRooms.map(room => {
       const savedData = proposal.roomData[room.id];
       const savedGroups = proposal.seatGroups?.[room.id];
@@ -1064,22 +1313,20 @@ export default function App() {
     const existing = proposals.find(p => p.id === id);
     if (!window.confirm(`Supprimer la configuration "${existing?.name || ''}" ?`)) return;
 
+    queueDbLog('Suppression', `Configuration "${existing?.name || id}" supprimée`);
     if (DEFAULT_PROPOSAL_IDS.has(id)) {
-      try {
-        const raw = localStorage.getItem(DISMISSED_DEFAULTS_KEY);
-        const list: string[] = raw ? JSON.parse(raw) : [];
-        if (!list.includes(id)) {
-          safeSetStorage(DISMISSED_DEFAULTS_KEY, JSON.stringify([...list, id]));
-        }
-      } catch {
-        safeSetStorage(DISMISSED_DEFAULTS_KEY, JSON.stringify([id]));
-      }
+      const nextDismissed = dismissedDefaults.includes(id)
+        ? dismissedDefaults
+        : [...dismissedDefaults, id];
+      setDismissedDefaults(nextDismissed);
+      safeSetStorage(DISMISSED_DEFAULTS_KEY, JSON.stringify(nextDismissed));
     }
     saveProposals(proposals.filter(p => p.id !== id));
   };
 
   const handleNewProposal = () => {
     if (!window.confirm('Réinitialiser toutes les places actives sur toutes les salles ?')) return;
+    queueDbLog('Réinitialisation', 'Nouveau planning (toutes places actives)');
     commitRooms(prevRooms => prevRooms.map(room => ({
       ...room,
       seats: room.seats.map(seat => ({ ...seat, isActive: true, groupId: undefined, isPmr: false }))
@@ -1095,6 +1342,7 @@ export default function App() {
       showToast('Aucun étudiant reconnu dans le texte/fichier.', 'error');
       return;
     }
+    queueDbLog('Étudiants', `Import de ${parsed.length} étudiant(s)`);
     setStudents(parsed);
     setAssignmentSeed(s => s + 1);
     showToast(`${parsed.length} étudiant(s) importé(s) et affecté(s).`, 'success');
@@ -1548,6 +1796,27 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setShowExamTools('database')}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-600 hover:text-white text-xs font-black uppercase tracking-widest transition-all"
+              title={
+                dbStats?.ready
+                  ? `Base SQLite active (${(dbStats.sizeBytes / 1024).toFixed(1)} Ko) — Cliquer pour gérer ou exporter .db`
+                  : 'Initialisation SQLite...'
+              }
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  dbStats?.ready
+                    ? dbSaving
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-emerald-400'
+                    : 'bg-slate-400 animate-pulse'
+                }`}
+              />
+              <Database className="w-3.5 h-3.5" /> SQLite
+            </button>
+
+            <button
               onClick={() => setShowExamTools('session')}
               className="flex items-center gap-2 px-3.5 py-2 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400 hover:bg-amber-500 hover:text-white text-xs font-black uppercase tracking-widest transition-all"
               title="Session, Groupes Anti-triche, Étudiants & Émargement"
@@ -1654,6 +1923,13 @@ export default function App() {
                 className="flex items-center gap-3 px-4 py-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs font-black uppercase tracking-widest text-amber-400 hover:bg-amber-500 hover:text-white transition-all"
               >
                 <SlidersHorizontal className="w-4 h-4" /> Examen & Logistique
+              </button>
+
+              <button
+                onClick={() => { setShowExamTools('database'); setShowMobileActions(false); }}
+                className="flex items-center gap-3 px-4 py-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-xs font-black uppercase tracking-widest text-emerald-400 hover:bg-emerald-600 hover:text-white transition-all"
+              >
+                <Database className="w-4 h-4" /> Base SQLite (.db)
               </button>
               
               <button 
@@ -2194,6 +2470,13 @@ export default function App() {
             onClearStudents={handleClearStudents}
             onExportAttendancePdf={handleExportAttendancePdf}
             onExportAssignmentsCsv={handleExportAssignmentsCsv}
+            dbStats={dbStats}
+            dbSaving={dbSaving}
+            changeLogs={changeLogs}
+            onForceSaveDb={handleForceSaveDb}
+            onExportSqliteDb={handleExportSqliteDb}
+            onImportSqliteDb={handleImportSqliteDb}
+            onClearChangeLogs={handleClearChangeLogs}
           />
         )}
       </AnimatePresence>

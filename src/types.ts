@@ -59,3 +59,22 @@ export interface SavedProposal {
   groups?: ExamGroup[];
   sessionInfo?: Partial<ExamSessionInfo>;
 }
+
+export interface ChangeLogEntry {
+  id: number;
+  createdAt: string;
+  action: string;
+  details: string;
+}
+
+export interface SqliteDbStats {
+  ready: boolean;
+  sizeBytes: number;
+  roomsCount: number;
+  seatsCount: number;
+  activeSeatsCount: number;
+  proposalsCount: number;
+  studentsCount: number;
+  logsCount: number;
+  lastSavedAt: string | null;
+}
