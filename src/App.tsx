@@ -1588,23 +1588,31 @@ export default function App() {
               gridTemplateColumns: `min-content repeat(${Math.max(cols, maxCol)}, min-content)`,
             }}
           >
-            {/* Column Toggle Buttons */}
-            {isBatchMode && blockId && (
-              <>
-                <div /> {/* Top-left corner */}
-                {Array.from({ length: Math.max(cols, maxCol) }).map((_, c) => (
-                  <div key={`col-toggle-${c}`} className="flex justify-center">
-                    <button
-                      onClick={() => toggleCol(room.id, blockId, c)}
-                      className="w-5 h-4 rounded bg-emerald-500/20 hover:bg-emerald-500 text-[10px] flex items-center justify-center text-white transition-colors"
-                      title="Sélectionner colonne"
-                    >
-                      ✓
-                    </button>
-                  </div>
-                ))}
-              </>
-            )}
+            {/* Column Headers (C1, C2... + optional Batch Toggle Buttons) */}
+            <div
+              className="border-r border-b border-[var(--border-color)] self-stretch"
+              style={{ gridColumn: 1, gridRow: 1 }}
+            />
+            {Array.from({ length: Math.max(cols, maxCol) }).map((_, c) => (
+              <div
+                key={`col-header-${c}`}
+                className="flex flex-col items-center justify-end gap-1 pb-1 border-b border-[var(--border-color)]"
+                style={{ gridColumn: c + 2, gridRow: 1 }}
+              >
+                {isBatchMode && blockId && (
+                  <button
+                    onClick={() => toggleCol(room.id, blockId, c)}
+                    className="w-5 h-4 rounded bg-emerald-500/20 hover:bg-emerald-500 text-[10px] flex items-center justify-center text-white transition-colors"
+                    title={`Sélectionner colonne C${c + 1}`}
+                  >
+                    ✓
+                  </button>
+                )}
+                <span className="text-[9px] font-mono font-bold text-[var(--text-secondary)] whitespace-nowrap leading-none">
+                  C{c + 1}
+                </span>
+              </div>
+            ))}
 
             {/* Row Headers (Labels + Toggles) */}
             {rows.map((r, rowIndex) => (
@@ -1613,14 +1621,14 @@ export default function App() {
                 className="flex items-center gap-2 pr-2 border-r border-[var(--border-color)] h-5"
                 style={{
                   gridColumn: 1,
-                  gridRow: rowIndex + (isBatchMode ? 2 : 1)
+                  gridRow: rowIndex + 2
                 }}
               >
                 {isBatchMode && blockId && (
                   <button
                     onClick={() => toggleRow(room.id, blockId, r)}
                     className="w-4 h-4 rounded bg-indigo-500/20 hover:bg-indigo-500 text-[10px] flex items-center justify-center text-white transition-colors shrink-0"
-                    title="Sélectionner ligne"
+                    title={`Sélectionner ligne R${r + 1}`}
                   >
                     ✓
                   </button>
@@ -1648,7 +1656,7 @@ export default function App() {
                   className={`relative select-none ${seat.isHidden ? 'opacity-30 grayscale scale-90' : ''}`}
                   style={{
                     gridColumn: seat.col + 2,
-                    gridRow: rowIndex + (isBatchMode ? 2 : 1)
+                    gridRow: rowIndex + 2
                   }}
                   data-seat-number={seatNumber ?? undefined}
                   data-student-name={studentLabel ?? undefined}

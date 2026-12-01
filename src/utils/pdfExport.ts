@@ -412,6 +412,7 @@ const drawRoomPage = (
 
   // Compute optimal block packing (1 row vs 2 rows when >= 4 blocks) to maximize seat readability
   const ROW_LABEL_UNITS = 0.95;
+  const COL_LABEL_UNITS = 0.62;
   const BLOCK_PAD_X_UNITS = 0.38;
   const BLOCK_PAD_Y_UNITS = 0.38;
   const BLOCK_TITLE_UNITS = 0.85;
@@ -423,6 +424,7 @@ const drawRoomPage = (
     const hUnits =
       BLOCK_PAD_Y_UNITS * 2 +
       (hasTitle ? BLOCK_TITLE_UNITS : 0) +
+      COL_LABEL_UNITS +
       Math.max(block.rows.length, 1);
     return { wUnits, hUnits, hasTitle };
   });
@@ -501,19 +503,37 @@ const drawRoomPage = (
       }
 
       const rowLabelW = ROW_LABEL_UNITS * cellSize;
+      const colLabelH = COL_LABEL_UNITS * cellSize;
       const dividerX = blockX + padX + rowLabelW - cellSize * 0.14;
       const seatsStartX = blockX + padX + rowLabelW;
+      const colHeaderY = gridTopY;
+      gridTopY += colLabelH;
+      const dividerY = gridTopY - cellSize * 0.1;
 
+      // Subtle dividers for row & column headers
       doc.setDrawColor(226, 232, 240);
       doc.setLineWidth(0.25);
-      doc.line(dividerX, gridTopY, dividerX, gridTopY + block.rows.length * cellSize);
+      doc.line(dividerX, colHeaderY, dividerX, gridTopY + block.rows.length * cellSize);
+      doc.line(
+        blockX + padX,
+        dividerY,
+        seatsStartX + Math.max(block.cols, 1) * cellSize,
+        dividerY
+      );
 
-      const rowIndexMap = new Map<number, number>(block.rows.map((r, idx) => [r, idx]));
-      const rowFontSize = Math.max(5.2, Math.min(8, cellSize * 0.62));
+      const headerFontSize = Math.max(4.8, Math.min(7.8, cellSize * 0.58));
       doc.setTextColor(100, 116, 139);
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(rowFontSize);
+      doc.setFontSize(headerFontSize);
 
+      // Column labels (C1, C2...)
+      for (let c = 0; c < Math.max(block.cols, 1); c++) {
+        const cx = seatsStartX + c * cellSize + cellSize / 2;
+        doc.text(`C${c + 1}`, cx, colHeaderY + colLabelH * 0.65, { align: 'center' });
+      }
+
+      // Row labels (R1, R2...)
+      const rowIndexMap = new Map<number, number>(block.rows.map((r, idx) => [r, idx]));
       block.rows.forEach((r, rIdx) => {
         const cy = gridTopY + rIdx * cellSize + cellSize * 0.56;
         doc.text(`R${r + 1}`, dividerX - cellSize * 0.16, cy, { align: 'right' });
