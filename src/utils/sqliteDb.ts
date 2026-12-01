@@ -492,10 +492,22 @@ class SqliteStore {
     if (this.sqlModule) return this.sqlModule;
     const isBrowser = typeof window !== 'undefined';
     const baseUrl = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL || '/';
-    this.sqlModule = await initSqlJs(
+    const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+
+    const loader =
+      typeof initSqlJs === 'function'
+        ? initSqlJs
+        : (initSqlJs as unknown as { default?: typeof initSqlJs }).default;
+
+    if (typeof loader !== 'function') {
+      throw new Error('Impossible de charger le module sql.js.');
+    }
+
+    this.sqlModule = await loader(
       isBrowser
         ? {
-            locateFile: (file: string) => `${baseUrl}${file}`,
+            locateFile: (file: string) =>
+              `${normalizedBase}${file.endsWith('.wasm') ? 'sql-wasm-browser.wasm' : file}`,
           }
         : undefined
     );

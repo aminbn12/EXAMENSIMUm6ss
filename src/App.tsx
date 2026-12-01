@@ -65,6 +65,7 @@ import {
   parseStudentsCsv
 } from './utils/examLogic';
 import { ExamToolsModal, ExamToolsTab, PaintTool } from './components/ExamToolsModal';
+import { SqliteModal } from './components/SqliteModal';
 import { sqliteStore, SqliteSnapshot } from './utils/sqliteDb';
 
 const DISMISSED_DEFAULTS_KEY = 'exam_dismissed_defaults';
@@ -293,11 +294,14 @@ export default function App() {
   const [isHeaderVisible, setIsHeaderVisible] = useState(true);
   const [showMobileActions, setShowMobileActions] = useState(false);
   const [showExamTools, setShowExamTools] = useState<false | ExamToolsTab>(false);
+  const [showSqliteModal, setShowSqliteModal] = useState(false);
   const [showPresetsMenu, setShowPresetsMenu] = useState(false);
 
   // SQLite persistence state
   const [dbStats, setDbStats] = useState<SqliteDbStats | null>(null);
   const [dbSaving, setDbSaving] = useState(false);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [dbInitNonce, setDbInitNonce] = useState(0);
   const [changeLogs, setChangeLogs] = useState<ChangeLogEntry[]>([]);
   const [dismissedDefaults, setDismissedDefaults] = useState<string[]>(() => {
     try {
@@ -435,6 +439,7 @@ export default function App() {
       if (e.key === 'Escape') {
         setShowSaved(false);
         setShowExamTools(false);
+        setShowSqliteModal(false);
         setShowPresetsMenu(false);
         setShowMobileActions(false);
         return;
@@ -590,10 +595,16 @@ export default function App() {
         }
         setDbStats(result.stats);
         setChangeLogs(result.logs);
+        setDbError(null);
         dbReadyRef.current = true;
       })
       .catch(err => {
         console.error('Failed to initialize SQLite database:', err);
+        if (!cancelled) {
+          setDbError(
+            err instanceof Error ? err.message : 'Erreur inconnue lors du chargement de SQLite.'
+          );
+        }
       });
 
     return () => {
@@ -603,7 +614,12 @@ export default function App() {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [dbInitNonce]);
+
+  const handleRetryDbInit = () => {
+    setDbError(null);
+    setDbInitNonce(n => n + 1);
+  };
 
   // Debounced auto-save to SQLite (IndexedDB) whenever app state changes
   useEffect(() => {
@@ -1838,21 +1854,25 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setShowExamTools('database')}
+              onClick={() => setShowSqliteModal(true)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-600 hover:text-white text-xs font-black uppercase tracking-widest transition-all"
               title={
-                dbStats?.ready
-                  ? `Base SQLite active (${(dbStats.sizeBytes / 1024).toFixed(1)} Ko) — Cliquer pour gérer ou exporter .db`
-                  : 'Initialisation SQLite...'
+                dbError
+                  ? `Erreur SQLite : ${dbError}`
+                  : dbStats?.ready
+                    ? `Base SQLite active (${(dbStats.sizeBytes / 1024).toFixed(1)} Ko) — Cliquer pour ouvrir`
+                    : 'Initialisation SQLite...'
               }
             >
               <span
                 className={`w-2 h-2 rounded-full ${
-                  dbStats?.ready
-                    ? dbSaving
-                      ? 'bg-amber-400 animate-pulse'
-                      : 'bg-emerald-400'
-                    : 'bg-slate-400 animate-pulse'
+                  dbError
+                    ? 'bg-red-500'
+                    : dbStats?.ready
+                      ? dbSaving
+                        ? 'bg-amber-400 animate-pulse'
+                        : 'bg-emerald-400'
+                      : 'bg-slate-400 animate-pulse'
                 }`}
               />
               <Database className="w-3.5 h-3.5" /> SQLite
@@ -1968,7 +1988,7 @@ export default function App() {
               </button>
 
               <button
-                onClick={() => { setShowExamTools('database'); setShowMobileActions(false); }}
+                onClick={() => { setShowSqliteModal(true); setShowMobileActions(false); }}
                 className="flex items-center gap-3 px-4 py-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-xs font-black uppercase tracking-widest text-emerald-400 hover:bg-emerald-600 hover:text-white transition-all"
               >
                 <Database className="w-4 h-4" /> Base SQLite (.db)
@@ -2509,9 +2529,20 @@ export default function App() {
             onClearStudents={handleClearStudents}
             onExportAttendancePdf={handleExportAttendancePdf}
             onExportAssignmentsCsv={handleExportAssignmentsCsv}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Standalone SQLite Database Modal */}
+      <AnimatePresence>
+        {showSqliteModal && (
+          <SqliteModal
+            onClose={() => setShowSqliteModal(false)}
             dbStats={dbStats}
             dbSaving={dbSaving}
+            dbError={dbError}
             changeLogs={changeLogs}
+            onRetryInit={handleRetryDbInit}
             onForceSaveDb={handleForceSaveDb}
             onExportSqliteDb={handleExportSqliteDb}
             onImportSqliteDb={handleImportSqliteDb}
