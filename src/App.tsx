@@ -123,12 +123,22 @@ const countProposalSeats = (proposal: SavedProposal, rooms: RoomLayout[]): numbe
   return count;
 };
 
-// Help component to auto-scale content to fit parent
-const FitContainer = ({ children }: { children: React.ReactNode }) => {
+interface FitLayoutContext {
+  isPortrait: boolean;
+}
+
+// Help component to auto-scale content to fit parent with maximum clarity and space efficiency
+const FitContainer = ({
+  children,
+}: {
+  children: (ctx: FitLayoutContext) => React.ReactNode;
+}) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(1);
   const [isOverflowing, setIsOverflowing] = useState(false);
+  const [isPortrait, setIsPortrait] = useState(false);
+  const [scaledHeight, setScaledHeight] = useState<number | null>(null);
 
   useEffect(() => {
     let rafId: number | null = null;
@@ -141,34 +151,40 @@ const FitContainer = ({ children }: { children: React.ReactNode }) => {
         const container = containerRef.current;
         const content = contentRef.current;
 
-        const padding = window.innerWidth < 768 ? 10 : 40;
-        const availableWidth = Math.max(container.offsetWidth - padding, 1);
-        const availableHeight = Math.max(container.offsetHeight - padding, 1);
+        const padX = window.innerWidth < 768 ? 10 : 20;
+        const padY = window.innerWidth < 768 ? 10 : 20;
+        const availableWidth = Math.max(container.clientWidth - padX, 1);
+        const availableHeight = Math.max(container.clientHeight - padY, 1);
 
-        const contentWidth = content.scrollWidth;
-        const contentHeight = content.scrollHeight;
+        const nextPortrait = availableHeight > availableWidth * 1.15 && window.innerWidth < 900;
+        setIsPortrait(prev => (prev !== nextPortrait ? nextPortrait : prev));
+
+        const contentWidth = content.offsetWidth;
+        const contentHeight = content.offsetHeight;
 
         if (contentWidth <= 0 || contentHeight <= 0) {
           setScale(1);
           setIsOverflowing(false);
+          setScaledHeight(null);
           return;
         }
 
         const scaleX = availableWidth / contentWidth;
         const scaleY = availableHeight / contentHeight;
 
-        // On small screens or limited space, prioritize width and allow vertical scroll if needed
-        let newScale = Math.min(scaleX, scaleY, 4.0);
+        // Maximize space usage while keeping rendering crisp (cap upscale at 2.8x)
+        let newScale = Math.min(scaleX, scaleY, 2.8);
         let nextOverflow = false;
 
-        if (newScale < 0.6 && scaleX > 0.6) {
-          newScale = scaleX;
+        if ((nextPortrait || newScale < 0.62) && scaleX > 0.62 && scaleY < scaleX * 0.85) {
+          newScale = Math.min(scaleX, 2.4);
           nextOverflow = true;
         }
 
         const clampedScale = Math.max(newScale, 0.3);
-        setScale(prev => (Math.abs(prev - clampedScale) > 0.005 ? clampedScale : prev));
+        setScale(prev => (Math.abs(prev - clampedScale) > 0.004 ? clampedScale : prev));
         setIsOverflowing(prev => (prev !== nextOverflow ? nextOverflow : prev));
+        setScaledHeight(nextOverflow ? Math.ceil(contentHeight * clampedScale) : null);
       });
     };
 
@@ -187,17 +203,31 @@ const FitContainer = ({ children }: { children: React.ReactNode }) => {
   }, []);
 
   return (
-    <div ref={containerRef} className={`w-full h-full flex justify-center ${isOverflowing ? 'overflow-y-auto pt-10 pb-20' : 'items-center overflow-hidden'}`}>
+    <div
+      ref={containerRef}
+      className={`w-full h-full flex justify-center ${
+        isOverflowing ? 'overflow-y-auto overflow-x-hidden py-3' : 'items-center overflow-hidden'
+      }`}
+    >
       <div
-        ref={contentRef}
-        style={{
-          transform: `scale(${scale})`,
-          transformOrigin: isOverflowing ? 'top center' : 'center center',
-          transition: 'transform 0.3s cubic-bezier(0.4, 0, 0.2, 1)'
-        }}
-        className="inline-block"
+        style={
+          isOverflowing && scaledHeight !== null
+            ? { height: `${scaledHeight}px` }
+            : undefined
+        }
+        className="flex justify-center"
       >
-        {children}
+        <div
+          ref={contentRef}
+          style={{
+            transform: `scale(${scale})`,
+            transformOrigin: isOverflowing ? 'top center' : 'center center',
+            transition: 'transform 0.22s cubic-bezier(0.4, 0, 0.2, 1)',
+          }}
+          className="w-max inline-block"
+        >
+          {children({ isPortrait })}
+        </div>
       </div>
     </div>
   );
@@ -1151,12 +1181,6 @@ export default function App() {
     showToast(`Salle renommée en "${nextName.trim()}".`, 'success');
   };
 
-  const toggleRoomStage = (roomId: string) => {
-    commitRooms(prev =>
-      prev.map(r => (r.id === roomId ? { ...r, showStage: r.showStage === false ? true : false } : r))
-    );
-  };
-
   const resetDefaultRooms = () => {
     if (!window.confirm('Réinitialiser toutes les salles à leur géométrie par défaut ? Vos modifications de structure seront perdues.')) {
       return;
@@ -1480,7 +1504,7 @@ export default function App() {
     event.target.value = '';
   };
 
-  const renderGridWithNumbers = (room: RoomLayout) => {
+  const renderGridWithNumbers = (room: RoomLayout, layout: FitLayoutContext) => {
     let globalOffset = 0;
 
     for (const r of rooms) {
@@ -1559,7 +1583,7 @@ export default function App() {
             )
           )}
           <div
-            className="grid gap-x-[10px] gap-y-[6px] items-center"
+            className="grid gap-x-[7px] gap-y-[5px] items-center"
             style={{
               gridTemplateColumns: `min-content repeat(${Math.max(cols, maxCol)}, min-content)`,
             }}
@@ -1656,33 +1680,43 @@ export default function App() {
       );
     };
 
+    const totalItems = blockIds.length + (isEditMode ? 1 : 0);
+    const useMultiRowGrid = !layout.isPortrait && totalItems >= 4;
+    const gridColsCount = useMultiRowGrid ? Math.ceil(totalItems / 2) : 1;
+
     return (
-      <div className="flex flex-col items-center gap-6 select-none">
-        {room.showStage !== false && (
-          <div className="px-10 py-1.5 rounded-full bg-slate-800/90 dark:bg-slate-800 border border-slate-600/50 text-[10px] font-black uppercase tracking-[0.3em] text-slate-200 shadow-sm">
-            Estrade / Tableau · Bureau Surveillants
+      <div
+        className={
+          layout.isPortrait && totalItems > 1
+            ? 'flex flex-col items-center gap-4 select-none'
+            : useMultiRowGrid
+              ? 'grid gap-4 items-start justify-items-center select-none'
+              : 'flex flex-nowrap items-start justify-center gap-4 select-none'
+        }
+        style={
+          useMultiRowGrid
+            ? { gridTemplateColumns: `repeat(${gridColsCount}, max-content)` }
+            : undefined
+        }
+      >
+        {blockIds.map((bid, index) => {
+          const blockSeats = blocksMap.get(bid)!;
+          const maxCol = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.col)) + 1 : 0;
+          const title = blockIds.length > 1 ? `Bloc ${index + 1}` : undefined;
+          return (
+            <div key={bid} className="seat-grid-container relative">
+              {renderBlockWithNumbers(blockSeats, maxCol, title, bid)}
+            </div>
+          );
+        })}
+        {isEditMode && (
+          <div
+            className="flex items-center justify-center border-2 border-dashed border-[var(--border-color)] rounded-2xl px-6 py-8 hover:bg-[var(--card-bg)] hover:border-indigo-500/50 cursor-pointer transition-colors self-stretch min-h-[120px]"
+            onClick={() => addBlock(room.id)}
+          >
+            <span className="text-[var(--text-secondary)] font-bold uppercase tracking-widest text-xs whitespace-nowrap">+ Nouveau Bloc</span>
           </div>
         )}
-        <div className="flex gap-8 flex-wrap justify-center items-start">
-          {blockIds.map((bid, index) => {
-            const blockSeats = blocksMap.get(bid)!;
-            const maxCol = blockSeats.length > 0 ? Math.max(...blockSeats.map(s => s.col)) + 1 : 0;
-            const title = blockIds.length > 1 ? `Bloc ${index + 1}` : undefined;
-            return (
-              <div key={bid} className="seat-grid-container relative">
-                {renderBlockWithNumbers(blockSeats, maxCol, title, bid)}
-              </div>
-            );
-          })}
-          {isEditMode && (
-            <div
-              className="flex items-center justify-center border-2 border-dashed border-[var(--border-color)] rounded-xl p-8 hover:bg-[var(--card-bg)] hover:border-indigo-500/50 cursor-pointer transition-colors"
-              onClick={() => addBlock(room.id)}
-            >
-              <span className="text-[var(--text-secondary)] font-bold uppercase tracking-widest text-xs">+ Nouveau Bloc</span>
-            </div>
-          )}
-        </div>
       </div>
     );
   };
@@ -2133,11 +2167,11 @@ export default function App() {
         )}
 
         {/* Viewport */}
-        <section className="flex-1 p-2 sm:p-6 relative flex flex-col overflow-hidden bg-[var(--bg-main)]">
+        <section className="flex-1 p-2 sm:p-4 relative flex flex-col overflow-hidden bg-[var(--bg-main)]">
           <div className="w-full h-full flex flex-col mx-auto max-w-full">
-            <div className="flex flex-col xl:flex-row xl:items-end justify-between mb-4 border-[var(--border-color)] border-b pb-4 shrink-0 transition-colors duration-300 gap-4">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between mb-2.5 border-[var(--border-color)] border-b pb-2.5 shrink-0 transition-colors duration-300 gap-2.5">
               <div>
-                <h2 className="text-3xl sm:text-5xl font-black uppercase tracking-tighter italic text-[var(--text-primary)] flex items-baseline flex-wrap gap-2 sm:gap-4 transition-colors duration-300">
+                <h2 className="text-2xl sm:text-3xl font-black uppercase tracking-tighter italic text-[var(--text-primary)] flex items-baseline flex-wrap gap-2 sm:gap-3 transition-colors duration-300">
                   {activeRoom.name}
                   <span className="text-xs sm:text-base font-mono font-black not-italic tracking-normal lowercase underline decoration-indigo-500/30 underline-offset-4">
                     <span className="text-emerald-600 dark:text-emerald-400 drop-shadow-[0_0_3px_rgba(16,185,129,0.5)] dark:drop-shadow-[0_0_5px_rgba(52,211,153,0.6)]">
@@ -2325,7 +2359,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex-1 border-[var(--border-color)] bg-[var(--card-bg)] rounded-2xl sm:rounded-[2.5rem] p-2 sm:p-4 flex flex-col items-center justify-center overflow-hidden shadow-xl shadow-slate-200/50 dark:shadow-none transition-colors duration-300 relative group">
+            <div className="flex-1 border-[var(--border-color)] bg-[var(--card-bg)] rounded-2xl sm:rounded-3xl p-1.5 sm:p-2.5 flex flex-col items-center justify-center overflow-hidden shadow-xl shadow-slate-200/50 dark:shadow-none transition-colors duration-300 relative group">
               {/* Subtle grid background for the room container in light mode */}
               <div className="absolute inset-0 opacity-[0.03] dark:hidden pointer-events-none" style={{ backgroundImage: 'radial-gradient(#000 1px, transparent 0)', backgroundSize: '24px 24px' }} />
               
@@ -2339,9 +2373,7 @@ export default function App() {
                   className="w-full h-full"
                 >
                   <FitContainer>
-                    <div className="p-4">
-                      {renderGridWithNumbers(activeRoom)}
-                    </div>
+                    {(layout) => renderGridWithNumbers(activeRoom, layout)}
                   </FitContainer>
                 </motion.div>
               </AnimatePresence>
@@ -2442,7 +2474,6 @@ export default function App() {
             totalActiveSeats={stats.totalCapacity}
             sessionInfo={sessionInfo}
             onUpdateSessionInfo={setSessionInfo}
-            onToggleRoomStage={toggleRoomStage}
             onResetDefaultRooms={resetDefaultRooms}
             groups={groups}
             onUpdateGroups={setGroups}

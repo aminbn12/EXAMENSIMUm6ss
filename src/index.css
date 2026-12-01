@@ -82,9 +82,9 @@
   /* ── Grille de sièges ──────────────────────────────────── */
   .seat-grid-container {
     background-color: var(--card-bg);
-    border: 2px solid var(--border-color);
+    border: 1.5px solid var(--border-color);
     box-shadow: 0 4px 6px -1px var(--shadow-color), 0 2px 4px -2px var(--shadow-color);
-    @apply p-5 rounded-2xl backdrop-blur-sm transition-all duration-300;
+    @apply p-3.5 rounded-2xl transition-colors duration-200;
   }
   
   .seat-grid-container:hover {

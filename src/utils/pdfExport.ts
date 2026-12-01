@@ -410,31 +410,12 @@ const drawRoomPage = (
     return;
   }
 
-  // Optional Stage / Board orientation bar
-  const showStage = room.showStage !== false;
-  let mapTopY = areaY + 4;
-  if (showStage) {
-    const stageW = 76;
-    const stageH = 5.5;
-    const stageX = areaX + (areaW - stageW) / 2;
-    const stageY = areaY + 3.5;
-    doc.setFillColor(30, 41, 59);
-    doc.roundedRect(stageX, stageY, stageW, stageH, 1.5, 1.5, 'F');
-    doc.setTextColor(226, 232, 240);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.5);
-    doc.text('ESTRADE / TABLEAU / BUREAU SURVEILLANTS', areaX + areaW / 2, stageY + 3.7, {
-      align: 'center',
-    });
-    mapTopY = stageY + stageH + 3.5;
-  }
-
-  // Compute uniform scale so all blocks fit cleanly side-by-side
-  const ROW_LABEL_UNITS = 1.05;
-  const BLOCK_PAD_X_UNITS = 0.55;
-  const BLOCK_PAD_Y_UNITS = 0.55;
-  const BLOCK_TITLE_UNITS = 0.95;
-  const BLOCK_GAP_UNITS = 0.9;
+  // Compute optimal block packing (1 row vs 2 rows when >= 4 blocks) to maximize seat readability
+  const ROW_LABEL_UNITS = 0.95;
+  const BLOCK_PAD_X_UNITS = 0.38;
+  const BLOCK_PAD_Y_UNITS = 0.38;
+  const BLOCK_TITLE_UNITS = 0.85;
+  const BLOCK_GAP_UNITS = 0.55;
 
   const blockUnitDims = info.blocks.map(block => {
     const hasTitle = Boolean(block.title);
@@ -446,144 +427,176 @@ const drawRoomPage = (
     return { wUnits, hUnits, hasTitle };
   });
 
-  const totalUnitsW =
-    blockUnitDims.reduce((sum, d) => sum + d.wUnits, 0) +
-    Math.max(info.blocks.length - 1, 0) * BLOCK_GAP_UNITS;
-  const maxUnitsH = Math.max(...blockUnitDims.map(d => d.hUnits));
-
-  const innerPadX = 6;
-  const innerPadBottom = 5;
+  const innerPadX = 4;
+  const innerPadY = 4;
   const usableW = areaW - innerPadX * 2;
-  const usableH = areaY + areaH - mapTopY - innerPadBottom;
+  const usableH = areaH - innerPadY * 2;
 
-  const cellSize = Math.min(usableW / totalUnitsW, usableH / maxUnitsH, 14.5);
+  const evalRows = (rowsIndices: number[][]) => {
+    const rowWidths = rowsIndices.map(
+      row =>
+        row.reduce((sum, idx) => sum + blockUnitDims[idx].wUnits, 0) +
+        Math.max(row.length - 1, 0) * BLOCK_GAP_UNITS
+    );
+    const rowHeights = rowsIndices.map(row =>
+      Math.max(...row.map(idx => blockUnitDims[idx].hUnits))
+    );
+    const totalW = Math.max(...rowWidths);
+    const totalH =
+      rowHeights.reduce((sum, h) => sum + h, 0) +
+      Math.max(rowsIndices.length - 1, 0) * BLOCK_GAP_UNITS;
+    const size = Math.min(usableW / totalW, usableH / totalH, 15.5);
+    return { rowsIndices, rowWidths, rowHeights, totalW, totalH, size };
+  };
 
-  const totalDrawW = totalUnitsW * cellSize;
-  const maxDrawH = maxUnitsH * cellSize;
+  const singleRowIndices = [info.blocks.map((_, i) => i)];
+  let bestLayout = evalRows(singleRowIndices);
 
-  let cursorX = areaX + (areaW - totalDrawW) / 2;
-  const startY = mapTopY + (usableH - maxDrawH) / 2;
-
-  info.blocks.forEach((block, bIdx) => {
-    const dim = blockUnitDims[bIdx];
-    const blockW = dim.wUnits * cellSize;
-    const blockH = dim.hUnits * cellSize;
-    const blockX = cursorX;
-    const blockY = startY + (maxDrawH - blockH) / 2;
-
-    doc.setFillColor(255, 255, 255);
-    doc.setDrawColor(203, 213, 225);
-    doc.setLineWidth(0.35);
-    doc.roundedRect(blockX, blockY, blockW, blockH, 2.5, 2.5, 'FD');
-
-    const padX = BLOCK_PAD_X_UNITS * cellSize;
-    const padY = BLOCK_PAD_Y_UNITS * cellSize;
-    let gridTopY = blockY + padY;
-
-    if (block.title) {
-      doc.setTextColor(71, 85, 105);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(Math.max(6.5, Math.min(9.5, cellSize * 0.78)));
-      doc.text(sanitizePdfText(block.title.toUpperCase()), blockX + blockW / 2, gridTopY + cellSize * 0.55, {
-        align: 'center',
-      });
-      gridTopY += BLOCK_TITLE_UNITS * cellSize;
+  if (info.blocks.length >= 4) {
+    const split = Math.ceil(info.blocks.length / 2);
+    const twoRowIndices = [
+      info.blocks.slice(0, split).map((_, i) => i),
+      info.blocks.slice(split).map((_, i) => i + split),
+    ];
+    const candidate = evalRows(twoRowIndices);
+    if (candidate.size > bestLayout.size) {
+      bestLayout = candidate;
     }
+  }
 
-    const rowLabelW = ROW_LABEL_UNITS * cellSize;
-    const dividerX = blockX + padX + rowLabelW - cellSize * 0.14;
-    const seatsStartX = blockX + padX + rowLabelW;
+  const cellSize = bestLayout.size;
+  const totalDrawH = bestLayout.totalH * cellSize;
+  let rowCursorY = areaY + (areaH - totalDrawH) / 2;
 
-    doc.setDrawColor(226, 232, 240);
-    doc.setLineWidth(0.25);
-    doc.line(dividerX, gridTopY, dividerX, gridTopY + block.rows.length * cellSize);
+  bestLayout.rowsIndices.forEach((rowIdxList, rowPos) => {
+    const rowDrawW = bestLayout.rowWidths[rowPos] * cellSize;
+    const rowDrawH = bestLayout.rowHeights[rowPos] * cellSize;
+    let cursorX = areaX + (areaW - rowDrawW) / 2;
 
-    const rowIndexMap = new Map<number, number>(block.rows.map((r, idx) => [r, idx]));
-    const rowFontSize = Math.max(5.2, Math.min(8, cellSize * 0.62));
-    doc.setTextColor(100, 116, 139);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(rowFontSize);
+    rowIdxList.forEach(bIdx => {
+      const block = info.blocks[bIdx];
+      const dim = blockUnitDims[bIdx];
+      const blockW = dim.wUnits * cellSize;
+      const blockH = dim.hUnits * cellSize;
+      const blockX = cursorX;
+      const blockY = rowCursorY + (rowDrawH - blockH) / 2;
 
-    block.rows.forEach((r, rIdx) => {
-      const cy = gridTopY + rIdx * cellSize + cellSize * 0.56;
-      doc.text(`R${r + 1}`, dividerX - cellSize * 0.16, cy, { align: 'right' });
-    });
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.35);
+      doc.roundedRect(blockX, blockY, blockW, blockH, 2.5, 2.5, 'FD');
 
-    const deskW = cellSize * 0.68;
-    const deskH = cellSize * 0.34;
-    const chairW = cellSize * 0.42;
-    const chairH = cellSize * 0.18;
-    const badgeR = Math.max(1.5, Math.min(2.6, cellSize * 0.24));
+      const padX = BLOCK_PAD_X_UNITS * cellSize;
+      const padY = BLOCK_PAD_Y_UNITS * cellSize;
+      let gridTopY = blockY + padY;
 
-    block.seats.forEach(seat => {
-      const rIdx = rowIndexMap.get(seat.row) ?? 0;
-      const cellX = seatsStartX + seat.col * cellSize;
-      const cellY = gridTopY + rIdx * cellSize;
-      const centerX = cellX + cellSize / 2;
-      const deskX = centerX - deskW / 2;
-      const deskY = cellY + cellSize * 0.28;
-      const chairX = centerX - chairW / 2;
-      const chairY = deskY + deskH + cellSize * 0.05;
-
-      if (seat.isActive) {
-        const seatGroup = seat.groupId ? groupById.get(seat.groupId) : undefined;
-        const baseRgb: [number, number, number] = seatGroup ? hexToRgb(seatGroup.color) : [16, 185, 129];
-        const borderRgb = darkenRgb(baseRgb, 0.25);
-        const lightRgb = lightenRgb(baseRgb, 0.72);
-
-        doc.setFillColor(baseRgb[0], baseRgb[1], baseRgb[2]);
-        doc.setDrawColor(borderRgb[0], borderRgb[1], borderRgb[2]);
-        doc.setLineWidth(0.22);
-        doc.roundedRect(deskX, deskY, deskW, deskH, 0.35, 0.35, 'FD');
-
-        doc.setFillColor(lightRgb[0], lightRgb[1], lightRgb[2]);
-        doc.setDrawColor(baseRgb[0], baseRgb[1], baseRgb[2]);
-        doc.roundedRect(chairX, chairY, chairW, chairH, 0.25, 0.25, 'FD');
-
-        // Number badge (top-left)
-        const num = info.seatNumbers.get(seat.id);
-        if (num !== undefined) {
-          const numStr = String(num);
-          const badgeW = numStr.length >= 3 ? badgeR * 2.55 : badgeR * 2.05;
-          const badgeH = badgeR * 1.65;
-          const badgeX = deskX - badgeW * 0.22;
-          const badgeY = deskY - badgeH * 0.58;
-
-          doc.setFillColor(79, 70, 229);
-          doc.roundedRect(badgeX, badgeY, badgeW, badgeH, badgeH / 2, badgeH / 2, 'F');
-
-          doc.setTextColor(255, 255, 255);
-          doc.setFont('helvetica', 'bold');
-          const numFont = Math.max(4.4, Math.min(6.4, badgeH * 1.9));
-          doc.setFontSize(numFont);
-          doc.text(numStr, badgeX + badgeW / 2, badgeY + badgeH * 0.72, { align: 'center' });
-        }
-
-        // PMR badge (top-right)
-        if (seat.isPmr) {
-          const pmrR = Math.max(1.2, badgeR * 0.72);
-          const pmrX = deskX + deskW + pmrR * 0.1;
-          const pmrY = deskY - pmrR * 0.1;
-          doc.setFillColor(2, 132, 199);
-          doc.circle(pmrX, pmrY, pmrR, 'F');
-          doc.setTextColor(255, 255, 255);
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(Math.max(4, pmrR * 2.3));
-          doc.text('P', pmrX, pmrY + pmrR * 0.38, { align: 'center' });
-        }
-      } else {
-        doc.setFillColor(226, 232, 240);
-        doc.setDrawColor(148, 163, 184);
-        doc.setLineWidth(0.2);
-        doc.roundedRect(deskX, deskY, deskW, deskH, 0.35, 0.35, 'FD');
-
-        doc.setFillColor(241, 245, 249);
-        doc.setDrawColor(148, 163, 184);
-        doc.roundedRect(chairX, chairY, chairW, chairH, 0.25, 0.25, 'FD');
+      if (block.title) {
+        doc.setTextColor(71, 85, 105);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(Math.max(6.5, Math.min(9.5, cellSize * 0.78)));
+        doc.text(sanitizePdfText(block.title.toUpperCase()), blockX + blockW / 2, gridTopY + cellSize * 0.52, {
+          align: 'center',
+        });
+        gridTopY += BLOCK_TITLE_UNITS * cellSize;
       }
+
+      const rowLabelW = ROW_LABEL_UNITS * cellSize;
+      const dividerX = blockX + padX + rowLabelW - cellSize * 0.14;
+      const seatsStartX = blockX + padX + rowLabelW;
+
+      doc.setDrawColor(226, 232, 240);
+      doc.setLineWidth(0.25);
+      doc.line(dividerX, gridTopY, dividerX, gridTopY + block.rows.length * cellSize);
+
+      const rowIndexMap = new Map<number, number>(block.rows.map((r, idx) => [r, idx]));
+      const rowFontSize = Math.max(5.2, Math.min(8, cellSize * 0.62));
+      doc.setTextColor(100, 116, 139);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(rowFontSize);
+
+      block.rows.forEach((r, rIdx) => {
+        const cy = gridTopY + rIdx * cellSize + cellSize * 0.56;
+        doc.text(`R${r + 1}`, dividerX - cellSize * 0.16, cy, { align: 'right' });
+      });
+
+      const deskW = cellSize * 0.68;
+      const deskH = cellSize * 0.34;
+      const chairW = cellSize * 0.42;
+      const chairH = cellSize * 0.18;
+      const badgeR = Math.max(1.5, Math.min(2.6, cellSize * 0.24));
+
+      block.seats.forEach(seat => {
+        const rIdx = rowIndexMap.get(seat.row) ?? 0;
+        const cellX = seatsStartX + seat.col * cellSize;
+        const cellY = gridTopY + rIdx * cellSize;
+        const centerX = cellX + cellSize / 2;
+        const deskX = centerX - deskW / 2;
+        const deskY = cellY + cellSize * 0.28;
+        const chairX = centerX - chairW / 2;
+        const chairY = deskY + deskH + cellSize * 0.05;
+
+        if (seat.isActive) {
+          const seatGroup = seat.groupId ? groupById.get(seat.groupId) : undefined;
+          const baseRgb: [number, number, number] = seatGroup ? hexToRgb(seatGroup.color) : [16, 185, 129];
+          const borderRgb = darkenRgb(baseRgb, 0.25);
+          const lightRgb = lightenRgb(baseRgb, 0.72);
+
+          doc.setFillColor(baseRgb[0], baseRgb[1], baseRgb[2]);
+          doc.setDrawColor(borderRgb[0], borderRgb[1], borderRgb[2]);
+          doc.setLineWidth(0.22);
+          doc.roundedRect(deskX, deskY, deskW, deskH, 0.35, 0.35, 'FD');
+
+          doc.setFillColor(lightRgb[0], lightRgb[1], lightRgb[2]);
+          doc.setDrawColor(baseRgb[0], baseRgb[1], baseRgb[2]);
+          doc.roundedRect(chairX, chairY, chairW, chairH, 0.25, 0.25, 'FD');
+
+          // Number badge (top-left)
+          const num = info.seatNumbers.get(seat.id);
+          if (num !== undefined) {
+            const numStr = String(num);
+            const badgeW = numStr.length >= 3 ? badgeR * 2.55 : badgeR * 2.05;
+            const badgeH = badgeR * 1.65;
+            const badgeX = deskX - badgeW * 0.22;
+            const badgeY = deskY - badgeH * 0.58;
+
+            doc.setFillColor(79, 70, 229);
+            doc.roundedRect(badgeX, badgeY, badgeW, badgeH, badgeH / 2, badgeH / 2, 'F');
+
+            doc.setTextColor(255, 255, 255);
+            doc.setFont('helvetica', 'bold');
+            const numFont = Math.max(4.4, Math.min(6.4, badgeH * 1.9));
+            doc.setFontSize(numFont);
+            doc.text(numStr, badgeX + badgeW / 2, badgeY + badgeH * 0.72, { align: 'center' });
+          }
+
+          // PMR badge (top-right)
+          if (seat.isPmr) {
+            const pmrR = Math.max(1.2, badgeR * 0.72);
+            const pmrX = deskX + deskW + pmrR * 0.1;
+            const pmrY = deskY - pmrR * 0.1;
+            doc.setFillColor(2, 132, 199);
+            doc.circle(pmrX, pmrY, pmrR, 'F');
+            doc.setTextColor(255, 255, 255);
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(Math.max(4, pmrR * 2.3));
+            doc.text('P', pmrX, pmrY + pmrR * 0.38, { align: 'center' });
+          }
+        } else {
+          doc.setFillColor(226, 232, 240);
+          doc.setDrawColor(148, 163, 184);
+          doc.setLineWidth(0.2);
+          doc.roundedRect(deskX, deskY, deskW, deskH, 0.35, 0.35, 'FD');
+
+          doc.setFillColor(241, 245, 249);
+          doc.setDrawColor(148, 163, 184);
+          doc.roundedRect(chairX, chairY, chairW, chairH, 0.25, 0.25, 'FD');
+        }
+      });
+
+      cursorX += blockW + BLOCK_GAP_UNITS * cellSize;
     });
 
-    cursorX += blockW + BLOCK_GAP_UNITS * cellSize;
+    rowCursorY += rowDrawH + BLOCK_GAP_UNITS * cellSize;
   });
 
   drawFooter(doc, LANDSCAPE_W, LANDSCAPE_H, pageNum, totalPages, legendItems);

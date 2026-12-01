@@ -51,7 +51,6 @@ interface ExamToolsModalProps {
   totalActiveSeats: number;
   sessionInfo: ExamSessionInfo;
   onUpdateSessionInfo: (next: ExamSessionInfo) => void;
-  onToggleRoomStage: (roomId: string) => void;
   onResetDefaultRooms: () => void;
   groups: ExamGroup[];
   onUpdateGroups: (next: ExamGroup[]) => void;
@@ -85,7 +84,6 @@ export const ExamToolsModal: React.FC<ExamToolsModalProps> = ({
   totalActiveSeats,
   sessionInfo,
   onUpdateSessionInfo,
-  onToggleRoomStage,
   onResetDefaultRooms,
   groups,
   onUpdateGroups,
@@ -493,17 +491,9 @@ export const ExamToolsModal: React.FC<ExamToolsModalProps> = ({
               </div>
 
               <div className="p-4 sm:p-5 rounded-2xl bg-[var(--card-bg)] border border-[var(--border-color)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <label className="flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={activeRoom.showStage !== false}
-                    onChange={() => onToggleRoomStage(activeRoom.id)}
-                    className="w-4 h-4 accent-indigo-600 rounded"
-                  />
-                  <span className="text-xs font-bold text-[var(--text-primary)]">
-                    Afficher l&apos;estrade / tableau sur &quot;{activeRoom.name}&quot; (écran & PDF)
-                  </span>
-                </label>
+                <span className="text-xs text-[var(--text-secondary)]">
+                  Restaurer la structure initiale des salles (blocs, rangées et colonnes d&apos;origine).
+                </span>
 
                 <button
                   onClick={onResetDefaultRooms}
