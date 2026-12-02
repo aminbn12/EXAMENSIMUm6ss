@@ -1,9 +1,8 @@
 {
   "version": 1,
-  "savedAt": "01/12/2026 10:59:15",
+  "savedAt": "02/12/2026 10:22:14",
   "savedBy": "Amine",
-  "note": "Parsiel 2026-2027",
-  "activeRoomId": "amphi2",
+  "activeRoomId": "conference",
   "rooms": [
     {
       "id": "omnisport",
@@ -1107,7 +1106,8 @@
           "blockId": "bloc1",
           "row": 11,
           "col": 5,
-          "isActive": false
+          "isActive": false,
+          "isHidden": true
         },
         {
           "id": "conf-bloc2-0-0",
@@ -1961,14 +1961,16 @@
           "blockId": "bloc2",
           "row": 11,
           "col": 0,
-          "isActive": false
+          "isActive": false,
+          "isHidden": true
         },
         {
           "id": "conf-bloc2-11-1",
           "blockId": "bloc2",
           "row": 11,
           "col": 1,
-          "isActive": false
+          "isActive": false,
+          "isHidden": true
         },
         {
           "id": "conf-bloc2-11-2",
@@ -2024,14 +2026,16 @@
           "blockId": "bloc2",
           "row": 11,
           "col": 9,
-          "isActive": false
+          "isActive": false,
+          "isHidden": true
         },
         {
           "id": "conf-bloc2-11-10",
           "blockId": "bloc2",
           "row": 11,
           "col": 10,
-          "isActive": false
+          "isActive": false,
+          "isHidden": true
         },
         {
           "id": "conf-bloc3-0-0",
@@ -2500,7 +2504,8 @@
           "blockId": "bloc3",
           "row": 11,
           "col": 0,
-          "isActive": false
+          "isActive": false,
+          "isHidden": true
         },
         {
           "id": "conf-bloc3-11-1",
@@ -2535,7 +2540,8 @@
           "blockId": "bloc3",
           "row": 11,
           "col": 5,
-          "isActive": false
+          "isActive": false,
+          "isHidden": false
         }
       ]
     },
